@@ -11,7 +11,9 @@ export function Rules({ project, master, base }: { project: string; master: stri
   const summary = useQuery({ queryKey: ["summary", project, master], queryFn: () => api.summary(project, master) });
   const rules = useQuery({ queryKey: ["rules", project, master], queryFn: () => api.rules(project, master) });
   const [preview, setPreview] = useState<Preview | null>(null);
-  const [fileName, setFileName] = useState("");
+  const [file, setFile] = useState<File | null>(null);
+  const fileName = file?.name ?? "";
+  const history = useQuery({ queryKey: ["rules-history", project, master], queryFn: () => api.rulesHistory(project, master) });
   const [search, setSearch] = useState("");
 
   const upload = useMutation({
@@ -20,15 +22,22 @@ export function Rules({ project, master, base }: { project: string; master: stri
     onError: (e: ApiError) => toast(e.message, "err"),
   });
   const save = useMutation({
-    mutationFn: () => api.saveRules(project, master, preview!.rows),
+    mutationFn: () => api.saveRules(project, master, file!),
     onSuccess: (r) => {
-      toast(`Saved ${r.saved} rule rows. They replace the previous dataset.`, "ok");
-      setPreview(null);
-      qc.invalidateQueries({ queryKey: ["rules", project, master] });
-      qc.invalidateQueries({ queryKey: ["summary", project, master] });
+      toast(`Saved ${r.saved} rule rows. The previous set is kept in Version history.`, "ok");
+      setPreview(null); setFile(null);
+      refresh();
     },
     onError: (e: ApiError) => toast(e.message, "err"),
   });
+  const restore = useMutation({
+    mutationFn: (id: string | number) => api.restoreRules(project, master, id),
+    onSuccess: (r) => { toast(`Restored ${r.restored} rule rows.`, "ok"); refresh(); },
+    onError: (e: ApiError) => toast(e.message, "err"),
+  });
+  function refresh() {
+    ["rules", "summary", "rules-history"].forEach((k) => qc.invalidateQueries({ queryKey: [k, project, master] }));
+  }
   const template = useMutation({ mutationFn: () => api.rulesTemplate(project, master), onError: (e: ApiError) => toast(e.message, "err") });
 
   const filtered = useMemo(() => {
@@ -62,13 +71,13 @@ export function Rules({ project, master, base }: { project: string; master: stri
         </div>
         <div className="card-body stack">
           <div className="small muted">Template columns: <strong>keys</strong> {currentColumns.slice(0, currentColumns.length - ruleFields.length).join(", ")} · <strong>{ruleFields.length} rule fields</strong> {ruleFields.slice(0, 6).join(", ")}{ruleFields.length > 6 ? "…" : ""}</div>
-          {!preview && <FileDrop accept=".xlsx,.xls" label="Upload completed rules (Excel)" busy={upload.isPending} onFile={(f) => { setFileName(f.name); upload.mutate(f); }} />}
+          {!preview && <FileDrop accept=".xlsx,.xls" label="Upload completed rules (Excel)" busy={upload.isPending} onFile={(f) => { setFile(f); upload.mutate(f); }} />}
           {preview && (
             <>
               <div className="row between">
                 <div><strong>{fileName}</strong> <span className="muted">· {preview.rows.length} rows</span></div>
                 <div className="row">
-                  <button className="btn" onClick={() => setPreview(null)}>Choose another file</button>
+                  <button className="btn" onClick={() => { setPreview(null); setFile(null); }}>Choose another file</button>
                   <button className="btn primary" disabled={save.isPending || preview.check.missing.length > 0} onClick={() => save.mutate()}>
                     {save.isPending ? "Saving…" : `Replace ${preview.current_count ?? 0} rows with ${preview.rows.length}`}
                   </button>
@@ -92,6 +101,26 @@ export function Rules({ project, master, base }: { project: string; master: stri
           {rules.isLoading ? <Skeleton h={120} /> : filtered.length
             ? <><DataTable columns={tableColumns} rows={filtered} max={500} />{filtered.length > 500 && <p className="small muted" style={{ marginTop: 8 }}>Showing the first 500 of {filtered.length}.</p>}</>
             : <p className="muted">{search ? "No rules match your search." : "No rules saved yet."}</p>}
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="card-head"><div><h2>Version history</h2><p>The last 10 rule sets that were replaced. Restoring one keeps the current set in history too.</p></div></div>
+        <div className="card-body">
+          {history.isLoading ? <Skeleton h={60} /> : history.data?.length ? (
+            <div className="table-wrap">
+              <table className="table">
+                <thead><tr><th>Replaced on</th><th>By</th><th className="num">Rows</th><th /></tr></thead>
+                <tbody>{history.data.map((h) => (
+                  <tr key={h.id}>
+                    <td>{new Date(h.at).toLocaleString()}</td><td>{h.username ?? "—"}</td><td className="num">{h.row_count}</td>
+                    <td className="num"><button className="btn sm" disabled={restore.isPending}
+                      onClick={() => window.confirm(`Replace the current rules with this version (${h.row_count} rows)?`) && restore.mutate(h.id)}>Restore</button></td>
+                  </tr>))}
+                </tbody>
+              </table>
+            </div>
+          ) : <p className="muted">No earlier versions yet.</p>}
         </div>
       </div>
     </div>

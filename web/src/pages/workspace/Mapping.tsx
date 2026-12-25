@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, ApiError, MAPPING_TYPES, type View } from "../../lib/api";
-import { Alert, Skeleton, useToast } from "../../components/ui";
+import { Alert, Modal, Skeleton, useToast } from "../../components/ui";
 
 type Row = { mapping_type: string; fixed_value: string };
 type Scope = "all" | "mandatory" | "optional" | "attention";
@@ -48,6 +48,8 @@ export function Mapping({ project, master }: { project: string; master: string }
   const [serverErrors, setServerErrors] = useState<Record<string, string>>({});
   const [search, setSearch] = useState("");
   const [scope, setScope] = useState<Scope>("all");
+  const [copyOpen, setCopyOpen] = useState(false);
+  const exportM = useMutation({ mutationFn: () => api.exportMappings(project, master), onError: (e: ApiError) => toast(e.message, "err") });
   useEffect(() => { setEdits({}); setServerErrors({}); }, [viewName]);
 
   const rows = useMemo(() => ({ ...original, ...edits }), [original, edits]);
@@ -115,6 +117,16 @@ export function Mapping({ project, master }: { project: string; master: string }
   });
 
   return (
+    <div className="stack">
+    <div className="row between">
+      <p className="muted small">Choose how each SAP field gets its value. Saved per view; the list on the left shows mandatory fields mapped.</p>
+      <div className="row">
+        <button className="btn sm" onClick={() => setCopyOpen(true)}>⧉ Copy from another project</button>
+        <button className="btn sm" disabled={exportM.isPending} onClick={() => exportM.mutate()}>⬇ Export mapping spec</button>
+      </div>
+    </div>
+    {copyOpen && <CopyDialog project={project} master={master} onClose={() => setCopyOpen(false)}
+      onDone={() => { setEdits({}); qc.invalidateQueries({ queryKey: ["mappings", project, master] }); qc.invalidateQueries({ queryKey: ["summary", project, master] }); }} />}
     <div className="split">
       <aside className="card viewlist" aria-label="SAP views">
         {views.map((v) => {
@@ -195,5 +207,36 @@ export function Mapping({ project, master }: { project: string; master: string }
         </div>
       </section>
     </div>
+    </div>
+  );
+}
+
+function CopyDialog({ project, master, onClose, onDone }: { project: string; master: string; onClose: () => void; onDone: () => void }) {
+  const toast = useToast();
+  const projects = useQuery({ queryKey: ["projects"], queryFn: api.projects });
+  const sources = (projects.data ?? []).filter((p) => p.project_name !== project && p.masters.includes(master));
+  const [from, setFrom] = useState("");
+  const m = useMutation({
+    mutationFn: () => api.copyMappings(project, master, from || sources[0].project_name),
+    onSuccess: (r) => { toast(`Copied ${r.copied} field mappings.`, "ok"); onDone(); onClose(); },
+  });
+  return (
+    <Modal title="Copy mappings from another project" onClose={onClose}>
+      {m.error && <Alert kind="err">{(m.error as ApiError).message}</Alert>}
+      {!sources.length ? <p className="muted">No other project you can open has {master}.</p> : (
+        <>
+          <p className="small muted">Every saved {master} mapping from the chosen project is copied here. Fields mapped in both are overwritten; others are kept.</p>
+          <label className="field"><span className="label-text">Copy from</span>
+            <select className="select" value={from || sources[0].project_name} onChange={(e) => setFrom(e.target.value)}>
+              {sources.map((p) => <option key={p.project_name}>{p.project_name}</option>)}
+            </select>
+          </label>
+          <div className="row" style={{ justifyContent: "flex-end" }}>
+            <button className="btn" onClick={onClose}>Cancel</button>
+            <button className="btn primary" disabled={m.isPending} onClick={() => m.mutate()}>Copy mappings</button>
+          </div>
+        </>
+      )}
+    </Modal>
   );
 }

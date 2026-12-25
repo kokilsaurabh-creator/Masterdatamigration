@@ -73,7 +73,9 @@ function Overview({ project, master, base }: { project: string; master: string; 
   const steps = [
     { done: mandPct === 100, title: "Map every mandatory field", text: `${t.mandatory_mapped} of ${t.mandatory} mandatory fields mapped across ${s.views.length} SAP views.`, to: "mapping", cta: "Open Field Mapping" },
     { done: !needsRules || s.rules_count > 0, title: "Load the rules dataset", text: needsRules ? `${s.rule_fields.length} fields use "Based on Fixed Rules". ${s.rules_count} rule rows saved.` : "No fields use rules yet, so nothing to load.", to: "rules", cta: "Open Rules" },
-    { done: false, title: "Generate the XML payload", text: "Download the source template, fill it in and upload it to build the SAP Migration Cockpit file.", to: "generate", cta: "Open Generate XML" },
+    { done: false, title: "Generate the XML payload", text: s.last_run
+        ? `Last generated ${new Date(s.last_run.at).toLocaleString()} by ${s.last_run.username ?? "unknown"}: ${s.last_run.total_rows} rows from ${s.last_run.source_records} records.`
+        : "Download the source template, fill it in and upload it to build the SAP Migration Cockpit file.", to: "generate", cta: "Open Generate XML" },
   ];
   const next = steps.find((x) => !x.done) ?? steps[2];
 

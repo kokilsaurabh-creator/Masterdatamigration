@@ -101,10 +101,9 @@ function ChangePassword({ onClose }: { onClose: () => void }) {
 
 export function Field({ label, help, error, children }: { label: string; help?: string; error?: string; children: ReactNode }) {
   return (
-    <label className="field">
-      <span className="label-text">{label}</span>
-      {children}
-      {error ? <span className="error">{error}</span> : help && <span className="help">{help}</span>}
-    </label>
+    <div className="field">
+      <label className="field-label"><span className="label-text">{label}</span>{children}</label>
+      {error ? <span className="error" role="alert">{error}</span> : help && <span className="help">{help}</span>}
+    </div>
   );
 }

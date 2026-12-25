@@ -264,6 +264,25 @@ def create_project(body: ProjectIn, admin: Admin, repo: Repo):
     return {"project_name": name, "primary_master": body.master_type, "masters": MASTER_TYPES}
 
 
+@projects.get("/{project}/progress")
+def project_progress(project: str, user: User, repo: Repo):
+    """Per-master progress for the projects page (only masters the user can open)."""
+    out = []
+    for master in MASTER_TYPES:
+        try:
+            require_access(repo, user, project, master)
+        except HTTPException as e:
+            if e.status_code == 404:
+                raise
+            continue
+        t = ws.mapping_summary(repo, project, master)["totals"]
+        runs = repo.list_runs(project, master)
+        out.append({"master": master, "mandatory": t["mandatory"], "mandatory_mapped": t["mandatory_mapped"],
+                    "configured": t["configured"], "rules_count": len(repo.list_rules(project, master)),
+                    "last_run_at": runs[0]["at"] if runs else None})
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Workspace: /projects/{project}/masters/{master}/...
 # ---------------------------------------------------------------------------

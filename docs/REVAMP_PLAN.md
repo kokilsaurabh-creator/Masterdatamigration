@@ -18,19 +18,24 @@
 | 3. Security | Done. bcrypt with silent upgrade, lockout, server-side permissions, audit log, change password, RLS script `002` |
 | 4. UI and UX | Done. React app in `web/`, tested end to end in a browser, light and dark themes, phone layout |
 | 5. Deployment | Config ready (`vercel.json`). **Not yet deployed**: needs the migration run and env vars set |
+| Extras | Done. Rule and run history, copy/export mappings, quality report, session invalidation (see below) |
 
 ### Found during the work
 - **Five SAP structures are shared between masters, not two.** Customer and Vendor share `S_CUST_GEN`, `S_CUST_COMPANY`, `S_TAX_NUMBERS` and `S_WITHHOLDING_TAX_DATA`. **Customer and Material share `S_MLAN`** (Tax Classification). The migration copies each shared row to every master that uses it, then keeps them separate.
 - **A second Customer sheet was silently dropped:** "Contact Internat. Addr. Vers.", from the same `". "` split bug as Additional Addresses. Both are fixed and covered by regression tests.
 - **Leading zeros were lost. Fixed.** Uploaded Excel files are now read with every cell as text, so `00`, `0100` and `0000012345` reach the XML unchanged. Rules uploaded before the fix store those values as numbers. The app flags this on the Rules and Generate pages and asks you to upload the rules file again.
-- **Wildcard expansion order isn't fixed.** Records produced from a `*` come out in an arbitrary order that can differ between runs. SAP doesn't care about row order, but a fixed order would make runs repeatable. This is a small change that also waits for approval.
+- **Wildcard expansion order wasn't fixed. Fixed.** Expanded rows now follow rule order, so the same input always gives the same file. `" * "` with spaces now counts as a wildcard, and characters XML can't hold are removed.
 - 2.2 item 6, fields with the same description, turned out to be **by design**. XML columns are keyed by description, so those fields would carry the same value anyway.
 
-### Still to do
-1. Run `001_revamp.sql` in Supabase, set the Vercel env vars, and deploy.
-2. Decide on the open behaviour fix above (fixed wildcard order). After deploying, upload each project's rules file again.
-3. Retire the Streamlit app (`app.py`, `ui/`), then run `002_enable_rls.sql`.
-4. Later options: copy mappings between projects, rule-set version history, a history of past XML runs.
+### Also built (beyond the original plan)
+Rule-set version history with restore. A history of generated XML files, downloadable again. Copy mappings from another project. Mapping-spec export to Excel. Per-master progress on the Projects page. A data-quality check on generated files (blank mandatory fields, values too long for SAP). Changing or resetting a password signs out other sessions. Upload size limit, gzip and security headers. The Streamlit app is retired (still on the backup branch).
+
+All decisions are listed in [`DECISIONS.md`](DECISIONS.md).
+
+### Still to do (your side)
+1. Run `db/migrations/001_revamp.sql` in Supabase, set the Vercel env vars, and deploy this branch.
+2. Upload each project's rules file again (leading-zero fix).
+3. Once the new app works, run `db/migrations/002_enable_rls.sql`.
 
 ---
 

@@ -4,7 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, ApiError, MASTERS } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { Field } from "../components/AppShell";
-import { Alert, Empty, Modal, Skeleton, useToast } from "../components/ui";
+import { Alert, Empty, Modal, Progress, Skeleton, useToast } from "../components/ui";
 
 const ICON: Record<string, string> = { "Material Master": "📦", "Vendor Master": "🚚", "Customer Master": "👥" };
 
@@ -42,13 +42,7 @@ export function Projects() {
         {list.map((p) => (
           <div key={p.project_name} className="card">
             <div className="card-head"><div><h3>📁 {p.project_name}</h3><p>Primary: {p.primary_master}</p></div></div>
-            <div className="card-body stack" style={{ gap: 8 }}>
-              {p.masters.map((m) => (
-                <Link key={m} className="btn" style={{ justifyContent: "space-between" }} to={`/p/${encodeURIComponent(p.project_name)}/${encodeURIComponent(m)}`}>
-                  <span>{ICON[m]} {m}</span><span className="muted">→</span>
-                </Link>
-              ))}
-            </div>
+            <ProjectMasters project={p.project_name} masters={p.masters} />
           </div>
         ))}
       </div>
@@ -88,5 +82,28 @@ function NewProject({ onClose }: { onClose: () => void }) {
         </div>
       </form>
     </Modal>
+  );
+}
+
+function ProjectMasters({ project, masters }: { project: string; masters: string[] }) {
+  const q = useQuery({ queryKey: ["progress", project], queryFn: () => api.progress(project), staleTime: 0 });
+  const byMaster = new Map((q.data ?? []).map((x) => [x.master, x]));
+  return (
+    <div className="card-body stack" style={{ gap: 8 }}>
+      {masters.map((m) => {
+        const pr = byMaster.get(m);
+        const pct = pr && pr.mandatory ? Math.round((pr.mandatory_mapped / pr.mandatory) * 100) : 0;
+        return (
+          <Link key={m} className="master-link" to={`/p/${encodeURIComponent(project)}/${encodeURIComponent(m)}`}>
+            <div className="row between" style={{ flexWrap: "nowrap" }}>
+              <span style={{ fontWeight: 500 }}>{ICON[m]} {m}</span>
+              <span className="small muted">{pr ? `${pct}% mapped` : q.isLoading ? "…" : ""}</span>
+            </div>
+            {pr && <Progress value={pr.mandatory_mapped} max={pr.mandatory || 1} />}
+            {pr && <div className="small muted">{pr.rules_count} rules · {pr.last_run_at ? `last XML ${new Date(pr.last_run_at).toLocaleDateString()}` : "no XML yet"}</div>}
+          </Link>
+        );
+      })}
+    </div>
   );
 }

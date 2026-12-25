@@ -333,3 +333,17 @@ def test_responses_are_compressed_and_hardened(client):
     r = client.get("/api/projects/Alpha/masters/Customer Master/schema", headers={**admin, "Accept-Encoding": "gzip"})
     assert r.headers.get("content-encoding") == "gzip"
     assert r.headers["x-content-type-options"] == "nosniff" and r.headers["cache-control"] == "no-store"
+
+
+def test_project_progress_only_lists_permitted_masters(client, repo):
+    admin = login(client, "admin", "Kokil@4242")
+    _map_general_data(client, admin)
+    prog = client.get("/api/projects/Alpha/progress", headers=admin).json()
+    assert [p["master"] for p in prog] == ["Material Master", "Vendor Master", "Customer Master"]
+    cust = next(p for p in prog if p["master"] == "Customer Master")
+    assert cust["mandatory_mapped"] >= 1 and cust["mandatory"] > cust["mandatory_mapped"]
+    uid = repo.get_user_by_username("pranjali")["id"]
+    client.post("/api/admin/permissions", headers=admin, json={"user_id": uid, "projects": ["Alpha"], "masters": ["Vendor Master"]})
+    user = login(client, "pranjali", "User1234")
+    assert [p["master"] for p in client.get("/api/projects/Alpha/progress", headers=user).json()] == ["Vendor Master"]
+    assert client.get("/api/projects/Nope/progress", headers=user).status_code == 404

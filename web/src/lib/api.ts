@@ -10,6 +10,7 @@ export interface Summary {
   views: ViewSummary[];
   totals: { fields: number; mandatory: number; mandatory_mapped: number; configured: number };
   rules_count: number; rules_numeric_keys: string[]; rule_fields: string[]; input_fields: string[]; storage_locations?: number;
+  last_run: Run | null;
 }
 export interface ColumnCheck { missing: string[]; extra: string[] }
 export interface Preview { columns: string[]; rows: Record<string, unknown>[]; check: ColumnCheck; total?: number; current_count?: number }
@@ -17,7 +18,10 @@ export interface Report {
   source_records: number; expanded_records: number; rules_loaded: number;
   rows_per_sheet: Record<string, number>; total_rows: number;
   warnings: { code: string; record: string; message: string }[];
+  quality: Record<string, { missing_mandatory?: Record<string, number>; too_long?: Record<string, { rows: number; max_length: number; example: string }> }>;
 }
+export interface Run { id: number | string; at: string; username: string | null; filename: string; source_records: number; total_rows: number; warnings: number }
+export interface RuleSnapshot { id: number | string; at: string; username: string | null; row_count: number }
 export interface Permission { id: number | string; user_id: number | string; username: string; project_name: string; master_type: string }
 export interface AuditEntry { id: number; at: string; username: string | null; action: string; project_name: string | null; master_type: string | null; details: Record<string, unknown> }
 
@@ -89,27 +93,38 @@ export const api = {
   login: (username: string, password: string) =>
     request<{ token: string; user: User; expires_in: number }>("POST", "/auth/login", { username, password }),
   me: () => request<User>("GET", "/auth/me"),
-  changePassword: (current_password: string, new_password: string) =>
-    request("POST", "/auth/change-password", { current_password, new_password }),
+  changePassword: async (current_password: string, new_password: string) => {
+    const res = await request<{ ok: boolean; token: string }>("POST", "/auth/change-password", { current_password, new_password });
+    session.set(res.token); // other sessions are signed out; this one continues
+    return res;
+  },
 
   projects: () => request<Project[]>("GET", "/projects"),
   createProject: (project_name: string, master_type: string) => request<Project>("POST", "/projects", { project_name, master_type }),
+  progress: (p: string) => request<{ master: string; mandatory: number; mandatory_mapped: number; configured: number; rules_count: number; last_run_at: string | null }[]>("GET", `/projects/${enc(p)}/progress`),
 
   schema: (p: string, m: string) => request<{ views: View[]; mapping_types: string[] }>("GET", `${ws(p, m)}/schema`),
   summary: (p: string, m: string) => request<Summary>("GET", `${ws(p, m)}/summary`),
   mappings: (p: string, m: string) => request<Mapping[]>("GET", `${ws(p, m)}/mappings`),
   saveMappings: (p: string, m: string, view: string, items: { field_name: string; mapping_type: string; fixed_value: string | null }[]) =>
     request<{ saved: number }>("PUT", `${ws(p, m)}/mappings`, { view, items }),
+  copyMappings: (p: string, m: string, from_project: string) => request<{ copied: number }>("POST", `${ws(p, m)}/mappings/copy`, { from_project }),
+  exportMappings: (p: string, m: string) => download(`${ws(p, m)}/mappings/export`, "Mapping_Spec.xlsx"),
 
   rules: (p: string, m: string) => request<{ columns: string[]; rows: Record<string, unknown>[] }>("GET", `${ws(p, m)}/rules`),
   rulesTemplate: (p: string, m: string) => download(`${ws(p, m)}/rules/template`, "Rules_Template.xlsx"),
   previewRules: (p: string, m: string, file: File) => request<Preview>("POST", `${ws(p, m)}/rules/preview`, upload(file)),
-  saveRules: (p: string, m: string, rows: Record<string, unknown>[]) => request<{ saved: number }>("PUT", `${ws(p, m)}/rules`, { rows }),
+  saveRules: (p: string, m: string, file: File) => request<{ saved: number }>("PUT", `${ws(p, m)}/rules`, upload(file)),
+  rulesHistory: (p: string, m: string) => request<RuleSnapshot[]>("GET", `${ws(p, m)}/rules/history`),
+  restoreRules: (p: string, m: string, id: RuleSnapshot["id"]) => request<{ restored: number }>("POST", `${ws(p, m)}/rules/history/${enc(String(id))}/restore`),
 
   sourceTemplate: (p: string, m: string) => download(`${ws(p, m)}/source-template`, "Upload_Template.xlsx"),
   previewSource: (p: string, m: string, file: File) => request<Preview>("POST", `${ws(p, m)}/source/preview`, upload(file)),
   generate: (p: string, m: string, file: File) =>
-    request<{ filename: string; report: Report; xml: string }>("POST", `${ws(p, m)}/generate`, upload(file)),
+    request<{ filename: string; report: Report; xml: string; run_id: Run["id"] | null }>("POST", `${ws(p, m)}/generate`, upload(file)),
+  runs: (p: string, m: string) => request<Run[]>("GET", `${ws(p, m)}/runs`),
+  run: (p: string, m: string, id: Run["id"]) => request<Run & { report: Report; source_file?: string }>("GET", `${ws(p, m)}/runs/${enc(String(id))}`),
+  downloadRun: (p: string, m: string, run: Run) => download(`${ws(p, m)}/runs/${enc(String(run.id))}/xml`, run.filename),
 
   users: () => request<User[]>("GET", "/admin/users"),
   createUser: (username: string, password: string, role: Role) => request<User>("POST", "/admin/users", { username, password, role }),
