@@ -108,14 +108,28 @@ def build_case(master, seed):
     return cfg, schema, df, mappings, rules, slocs
 
 
+def _sheet(view_name, schema):
+    return engine.sheet_name_for_view(view_name, schema)
+
+
+def _legacy_split_broken(view_name, schema):
+    return engine.sheet_name_for_view(view_name) != _sheet(view_name, schema)
+
+
 @pytest.mark.parametrize("master", MASTER_TYPES)
 @pytest.mark.parametrize("seed", SEEDS)
 def test_matches_legacy(master, seed):
     cfg, schema, df, mappings, rules, slocs = build_case(master, seed)
     tpl = template_path(master)
 
+    # Intentional fix: the original code split view names on '. ', which
+    # dropped Customer '1.1 Additional Addresses' and 'Contact Internat. Addr.
+    # Vers.'. Feed the oracle those view names in a form its split resolves
+    # correctly; everything else must match exactly.
+    legacy_mappings = [dict(m, view_name="0. " + _sheet(m["view_name"], schema)) if _legacy_split_broken(m["view_name"], schema) else m
+                       for m in mappings]
     legacy_xml, legacy_warnings = run_legacy(
-        df.copy(), rules, mappings, slocs, schema, list(cfg.rule_keys), list(cfg.base_columns),
+        df.copy(), rules, legacy_mappings, slocs, schema, list(cfg.rule_keys), list(cfg.base_columns),
         cfg.primary_key, str(tpl), master)
     new_xml, report = engine.generate_payload(master, df.copy(), mappings, rules, schema, slocs, tpl)
 
@@ -132,3 +146,22 @@ def test_cases_exercise_the_engine():
             _, report = engine.generate_payload(master, df, mappings, rules, schema, slocs)
             total_rows += sum(report.rows_per_sheet.values())
     assert total_rows > 500
+
+
+@pytest.mark.parametrize("sheet", ["Additional Addresses", "Contact Internat. Addr. Vers."])
+def test_previously_dropped_customer_sheets_now_generated(sheet):
+    """Regression: these sheets were silently missing from Customer payloads."""
+    schema = load_schema("Customer Master")
+    field = schema[sheet][0]
+    desc = field.get("description", field.get("field_name"))
+    mappings = [{"view_name": get_legacy_view_info(sheet)[0], "field_name": desc,
+                 "mapping_type": "Fixed Values", "fixed_value": "SHEET-OK"}]
+    xml, report = engine.generate_payload("Customer Master", [{"Customer Number": "C1"}], mappings, [], schema)
+    assert report.rows_per_sheet.get(sheet) == 1
+    assert "SHEET-OK" in xml
+
+
+def test_only_known_views_were_affected():
+    broken = {v for m in MASTER_TYPES for v in load_schema(m)
+              if _legacy_split_broken(get_legacy_view_info(v)[0], load_schema(m))}
+    assert broken == {"Additional Addresses", "Contact Internat. Addr. Vers."}

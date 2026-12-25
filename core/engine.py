@@ -22,7 +22,7 @@ from typing import Any, Iterable
 
 import pandas as pd
 
-from core.masters import MasterConfig, get_master_config, template_path as default_template_path
+from core.masters import MasterConfig, get_legacy_view_info, get_master_config, template_path as default_template_path
 
 # Columns checked (in this order) when a row's configured primary key is blank.
 PK_FALLBACK_COLUMNS = ["Vendor Code", "Vendor code", "Supplier Number", "Vendor Number", "Supplier",
@@ -105,8 +105,17 @@ def get_record_value(record: dict, fname: str, primary_key: str) -> str:
     return ""
 
 
-def sheet_name_for_view(view_name: str) -> str:
-    """'3. Sales Data' -> 'Sales Data'. Kept identical to the original split."""
+def sheet_name_for_view(view_name: str, schema: dict | None = None) -> str:
+    """DB view name -> schema sheet name, e.g. '3. Sales Data' -> 'Sales Data'.
+
+    Looks the name up in the schema first. The original code only split on
+    '. ', which missed '1.1 Additional Addresses' and silently dropped that
+    sheet from Customer payloads.
+    """
+    if schema is not None:
+        for sheet in schema:
+            if get_legacy_view_info(sheet)[0] == view_name:
+                return sheet
     return view_name.split(". ", 1)[-1] if ". " in view_name else view_name
 
 
@@ -227,7 +236,7 @@ def resolve_records(records: list[dict], mappings: list[dict], rules: list[dict]
     for idx, rec in enumerate(records):
         matched = match_rule(rec, rules, cfg.rule_keys)
         for m in mappings:
-            sheet = sheet_name_for_view(m["view_name"])
+            sheet = sheet_name_for_view(m["view_name"], schema)
             if sheet not in schema:
                 continue
             field_name = m["field_name"]
