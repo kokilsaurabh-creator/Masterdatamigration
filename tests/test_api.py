@@ -16,8 +16,8 @@ SECRET = "test-secret-that-is-long-enough-for-hs256"
 def repo():
     r = MemoryRepository()
     # admin has a LEGACY sha256 hash, as existing accounts do today
-    r.create_user({"username": "admin", "password_hash": hashlib.sha256(b"Kokil@4242").hexdigest(), "role": "Admin"})
-    r.create_user({"username": "pranjali", "password_hash": hash_password("User1234"), "role": "User"})
+    r.create_user({"username": "admin", "password_hash": hashlib.sha256(b"Adm1n-Test-Only").hexdigest(), "role": "Admin"})
+    r.create_user({"username": "tester", "password_hash": hash_password("User1234"), "role": "User"})
     r.create_project("Alpha", "Customer Master")
     r.create_project("Beta", "Material Master")
     return r
@@ -44,18 +44,18 @@ def xlsx(rows):
 
 
 def test_legacy_hash_login_upgrades_to_bcrypt(client, repo):
-    login(client, "admin", "Kokil@4242")
+    login(client, "admin", "Adm1n-Test-Only")
     stored = repo.get_user_by_username("admin")["password_hash"]
     assert stored.startswith("$2")
-    login(client, "admin", "Kokil@4242")  # still works after upgrade
+    login(client, "admin", "Adm1n-Test-Only")  # still works after upgrade
 
 
 def test_lockout_after_failed_attempts(client, repo):
     for _ in range(4):
-        assert client.post("/api/auth/login", json={"username": "pranjali", "password": "x"}).status_code == 401
-    assert client.post("/api/auth/login", json={"username": "pranjali", "password": "x"}).status_code == 403
-    assert repo.get_user_by_username("pranjali")["is_locked"]
-    assert client.post("/api/auth/login", json={"username": "pranjali", "password": "User1234"}).status_code == 403
+        assert client.post("/api/auth/login", json={"username": "tester", "password": "x"}).status_code == 401
+    assert client.post("/api/auth/login", json={"username": "tester", "password": "x"}).status_code == 403
+    assert repo.get_user_by_username("tester")["is_locked"]
+    assert client.post("/api/auth/login", json={"username": "tester", "password": "User1234"}).status_code == 403
 
 
 def test_requires_token(client):
@@ -64,11 +64,11 @@ def test_requires_token(client):
 
 
 def test_user_sees_only_permitted_projects_and_server_enforces_it(client, repo):
-    admin = login(client, "admin", "Kokil@4242")
-    uid = repo.get_user_by_username("pranjali")["id"]
+    admin = login(client, "admin", "Adm1n-Test-Only")
+    uid = repo.get_user_by_username("tester")["id"]
     assert client.post("/api/admin/permissions", headers=admin,
                        json={"user_id": uid, "projects": ["Alpha"], "masters": ["Customer Master"]}).json() == {"granted": 1}
-    user = login(client, "pranjali", "User1234")
+    user = login(client, "tester", "User1234")
     projects = client.get("/api/projects", headers=user).json()
     assert projects == [{"project_name": "Alpha", "primary_master": "Customer Master", "masters": ["Customer Master"]}]
     assert client.get("/api/projects/Alpha/masters/Customer Master/summary", headers=user).status_code == 200
@@ -78,7 +78,7 @@ def test_user_sees_only_permitted_projects_and_server_enforces_it(client, repo):
 
 
 def test_mapping_validation_matches_original_rules(client):
-    admin = login(client, "admin", "Kokil@4242")
+    admin = login(client, "admin", "Adm1n-Test-Only")
     base = "/api/projects/Alpha/masters/Customer Master"
     schema = client.get(f"{base}/schema", headers=admin).json()
     view = schema["views"][0]
@@ -94,7 +94,7 @@ def test_mapping_validation_matches_original_rules(client):
 
 
 def test_customer_and_vendor_mappings_no_longer_overwrite_each_other(client):
-    admin = login(client, "admin", "Kokil@4242")
+    admin = login(client, "admin", "Adm1n-Test-Only")
     for master, value in (("Customer Master", "CUST"), ("Vendor Master", "VEND")):
         base = f"/api/projects/Alpha/masters/{master}"
         view = next(v for v in client.get(f"{base}/schema", headers=admin).json()["views"] if v["name"] == "General Data")
@@ -107,7 +107,7 @@ def test_customer_and_vendor_mappings_no_longer_overwrite_each_other(client):
 
 
 def test_end_to_end_customer_generation(client):
-    admin = login(client, "admin", "Kokil@4242")
+    admin = login(client, "admin", "Adm1n-Test-Only")
     base = "/api/projects/Alpha/masters/Customer Master"
     views = client.get(f"{base}/schema", headers=admin).json()["views"]
     gen = next(v for v in views if v["name"] == "General Data")
@@ -141,7 +141,7 @@ def test_end_to_end_customer_generation(client):
 
 
 def test_admin_user_management(client, repo):
-    admin = login(client, "admin", "Kokil@4242")
+    admin = login(client, "admin", "Adm1n-Test-Only")
     r = client.post("/api/admin/users", headers=admin, json={"username": "new", "password": "short", "role": "User"})
     assert r.status_code == 400
     r = client.post("/api/admin/users", headers=admin, json={"username": "new", "password": "Passw0rd!", "role": "User"})
@@ -155,16 +155,16 @@ def test_admin_user_management(client, repo):
 
 
 def test_change_own_password(client):
-    user = login(client, "pranjali", "User1234")
+    user = login(client, "tester", "User1234")
     assert client.post("/api/auth/change-password", headers=user,
                        json={"current_password": "wrong", "new_password": "NewPass99"}).status_code == 400
     assert client.post("/api/auth/change-password", headers=user,
                        json={"current_password": "User1234", "new_password": "NewPass99"}).status_code == 200
-    login(client, "pranjali", "NewPass99")
+    login(client, "tester", "NewPass99")
 
 
 def test_storage_locations_upload(client, repo):
-    admin = login(client, "admin", "Kokil@4242")
+    admin = login(client, "admin", "Adm1n-Test-Only")
     csv = b"Plant Code,Storage Location Code\np100,sl01\nP100,SL01\nP200,SL02\n,\n"
     r = client.post("/api/admin/projects/Beta/storage-locations", headers=admin, files={"file": ("s.csv", csv, "text/csv")})
     assert r.json() == {"processed": 4, "added": 2}
@@ -172,7 +172,7 @@ def test_storage_locations_upload(client, repo):
 
 def test_leading_zeros_kept_from_excel(client, repo):
     """'00' / '0100' typed as text in Excel must reach the XML unchanged."""
-    admin = login(client, "admin", "Kokil@4242")
+    admin = login(client, "admin", "Adm1n-Test-Only")
     base = "/api/projects/Alpha/masters/Customer Master"
     gen = next(v for v in client.get(f"{base}/schema", headers=admin).json()["views"] if v["name"] == "General Data")
     items = [{"field_name": f["description"],
@@ -191,7 +191,7 @@ def test_leading_zeros_kept_from_excel(client, repo):
 
 
 def test_rules_saved_as_numbers_are_flagged(client, repo):
-    admin = login(client, "admin", "Kokil@4242")
+    admin = login(client, "admin", "Adm1n-Test-Only")
     repo.replace_rules("Alpha", "Customer Master", [{"Division": 0, "Company Code": "1000"}])  # pre-fix data
     s = client.get("/api/projects/Alpha/masters/Customer Master/summary", headers=admin).json()
     assert s["rules_numeric_keys"] == ["Division"]
@@ -221,8 +221,8 @@ def _map_general_data(client, headers, project="Alpha", master="Customer Master"
 
 
 def test_password_change_signs_out_other_sessions(client):
-    first = login(client, "pranjali", "User1234")
-    second = login(client, "pranjali", "User1234")
+    first = login(client, "tester", "User1234")
+    second = login(client, "tester", "User1234")
     r = client.post("/api/auth/change-password", headers=second,
                     json={"current_password": "User1234", "new_password": "Changed99"})
     assert r.status_code == 200
@@ -232,20 +232,20 @@ def test_password_change_signs_out_other_sessions(client):
 
 
 def test_admin_reset_signs_user_out(client, repo):
-    user = login(client, "pranjali", "User1234")
-    admin = login(client, "admin", "Kokil@4242")
-    uid = repo.get_user_by_username("pranjali")["id"]
+    user = login(client, "tester", "User1234")
+    admin = login(client, "admin", "Adm1n-Test-Only")
+    uid = repo.get_user_by_username("tester")["id"]
     client.post(f"/api/admin/users/{uid}/reset-password", headers=admin, json={"new_password": "Reset1234"})
     assert client.get("/api/auth/me", headers=user).status_code == 401
 
 
 def test_legacy_login_token_survives_hash_upgrade(client):
-    h = login(client, "admin", "Kokil@4242")  # this login upgrades the stored hash
+    h = login(client, "admin", "Adm1n-Test-Only")  # this login upgrades the stored hash
     assert client.get("/api/auth/me", headers=h).status_code == 200
 
 
 def test_project_name_rules(client):
-    admin = login(client, "admin", "Kokil@4242")
+    admin = login(client, "admin", "Adm1n-Test-Only")
     for bad in ["../x", "a/b", "-lead", "x" * 121, ""]:
         assert client.post("/api/projects", headers=admin, json={"project_name": bad, "master_type": "Material Master"}).status_code in (400, 422), bad
     assert client.post("/api/projects", headers=admin, json={"project_name": "EU Rollout_2026.v2", "master_type": "Material Master"}).status_code == 201
@@ -253,7 +253,7 @@ def test_project_name_rules(client):
 
 
 def test_upload_limits(client):
-    admin = login(client, "admin", "Kokil@4242")
+    admin = login(client, "admin", "Adm1n-Test-Only")
     base = _map_general_data(client, admin)
     object.__setattr__(main.settings, "max_upload_mb", 0.001)
     big = xlsx([{"Customer Number": f"C{i}"} for i in range(200)])
@@ -269,7 +269,7 @@ def test_upload_limits(client):
 
 
 def test_rules_require_template_columns_and_keep_history(client):
-    admin = login(client, "admin", "Kokil@4242")
+    admin = login(client, "admin", "Adm1n-Test-Only")
     base = _map_general_data(client, admin)
     cols = list(pd.read_excel(io.BytesIO(client.get(f"{base}/rules/template", headers=admin).content)).columns)
     r = client.put(f"{base}/rules", headers=admin, files={"file": ("r.xlsx", xlsx([{"Company Code": "1000"}]), "x")})
@@ -287,7 +287,7 @@ def test_rules_require_template_columns_and_keep_history(client):
 
 
 def test_generation_runs_are_kept_and_downloadable(client):
-    admin = login(client, "admin", "Kokil@4242")
+    admin = login(client, "admin", "Adm1n-Test-Only")
     base = _map_general_data(client, admin, rule_field=False)
     src = xlsx([{"Customer Number": "C-77"}])
     gen = client.post(f"{base}/generate", headers=admin, files={"file": ("src.xlsx", src, "x")}).json()
@@ -301,7 +301,7 @@ def test_generation_runs_are_kept_and_downloadable(client):
 
 
 def test_copy_mappings_between_projects_respects_access(client, repo):
-    admin = login(client, "admin", "Kokil@4242")
+    admin = login(client, "admin", "Adm1n-Test-Only")
     _map_general_data(client, admin, project="Alpha")
     r = client.post("/api/projects/Beta/masters/Customer Master/mappings/copy", headers=admin, json={"from_project": "Alpha"})
     assert r.status_code == 200 and r.json()["copied"] > 0
@@ -309,15 +309,15 @@ def test_copy_mappings_between_projects_respects_access(client, repo):
     b = client.get("/api/projects/Beta/masters/Customer Master/mappings", headers=admin).json()
     assert sorted((m["field_name"], m["mapping_type"]) for m in a) == sorted((m["field_name"], m["mapping_type"]) for m in b)
 
-    uid = repo.get_user_by_username("pranjali")["id"]
+    uid = repo.get_user_by_username("tester")["id"]
     client.post("/api/admin/permissions", headers=admin, json={"user_id": uid, "projects": ["Beta"], "masters": ["Customer Master"]})
-    user = login(client, "pranjali", "User1234")
+    user = login(client, "tester", "User1234")
     r = client.post("/api/projects/Beta/masters/Customer Master/mappings/copy", headers=user, json={"from_project": "Alpha"})
     assert r.status_code == 403  # no access to the source project
 
 
 def test_mapping_spec_export(client):
-    admin = login(client, "admin", "Kokil@4242")
+    admin = login(client, "admin", "Adm1n-Test-Only")
     base = _map_general_data(client, admin)
     r = client.get(f"{base}/mappings/export", headers=admin)
     assert r.status_code == 200
@@ -329,21 +329,21 @@ def test_mapping_spec_export(client):
 
 
 def test_responses_are_compressed_and_hardened(client):
-    admin = login(client, "admin", "Kokil@4242")
+    admin = login(client, "admin", "Adm1n-Test-Only")
     r = client.get("/api/projects/Alpha/masters/Customer Master/schema", headers={**admin, "Accept-Encoding": "gzip"})
     assert r.headers.get("content-encoding") == "gzip"
     assert r.headers["x-content-type-options"] == "nosniff" and r.headers["cache-control"] == "no-store"
 
 
 def test_project_progress_only_lists_permitted_masters(client, repo):
-    admin = login(client, "admin", "Kokil@4242")
+    admin = login(client, "admin", "Adm1n-Test-Only")
     _map_general_data(client, admin)
     prog = client.get("/api/projects/Alpha/progress", headers=admin).json()
     assert [p["master"] for p in prog] == ["Material Master", "Vendor Master", "Customer Master"]
     cust = next(p for p in prog if p["master"] == "Customer Master")
     assert cust["mandatory_mapped"] >= 1 and cust["mandatory"] > cust["mandatory_mapped"]
-    uid = repo.get_user_by_username("pranjali")["id"]
+    uid = repo.get_user_by_username("tester")["id"]
     client.post("/api/admin/permissions", headers=admin, json={"user_id": uid, "projects": ["Alpha"], "masters": ["Vendor Master"]})
-    user = login(client, "pranjali", "User1234")
+    user = login(client, "tester", "User1234")
     assert [p["master"] for p in client.get("/api/projects/Alpha/progress", headers=user).json()] == ["Vendor Master"]
     assert client.get("/api/projects/Nope/progress", headers=user).status_code == 404
