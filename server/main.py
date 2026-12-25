@@ -5,7 +5,10 @@ On Vercel the same app is served by api/index.py.
 """
 from __future__ import annotations
 
+import base64
+import gzip
 import logging
+import re
 from functools import lru_cache
 from typing import Annotated, Any
 from urllib.parse import quote
@@ -13,6 +16,7 @@ from urllib.parse import quote
 import jwt
 from fastapi import APIRouter, Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
@@ -21,7 +25,7 @@ from core.masters import MASTER_TYPES, MAPPING_TYPES, SchemaError, get_master_co
 from server import workspace as ws
 from server.config import settings
 from server.repository import Repository
-from server.security import (create_token, decode_token, hash_password, is_legacy_hash,
+from server.security import (create_token, decode_token, hash_password, is_legacy_hash, password_version,
                              validate_new_password, verify_password)
 
 log = logging.getLogger("mdh")
@@ -73,6 +77,8 @@ def current_user(request: Request, repo: Repo, secret: Annotated[str, Depends(ge
     user = repo.get_user(claims["sub"])
     if not user:
         raise HTTPException(401, "Account no longer exists.")
+    if claims.get("pwv") != password_version(user.get("password_hash", "")):
+        raise HTTPException(401, "Your password was changed. Please sign in again.")
     if user.get("is_locked"):
         raise HTTPException(403, "Your account is locked. Please contact an Administrator.")
     return user
@@ -131,6 +137,26 @@ def slug(s: str) -> str:
     return s.replace(" ", "_")
 
 
+async def read_upload(file: UploadFile) -> bytes:
+    data = await file.read()
+    if not data:
+        raise HTTPException(400, "The uploaded file is empty.")
+    if len(data) > settings.max_upload_mb * 1024 * 1024:
+        raise HTTPException(413, f"The file is larger than {settings.max_upload_mb:g} MB. Split it into smaller files.")
+    return data
+
+
+async def read_excel(file: UploadFile):
+    try:
+        return ws.read_excel_upload(await read_upload(file))
+    except ws.ValidationError as e:
+        raise HTTPException(422, e.errors[0]["message"])
+
+
+# Letters, digits, spaces, dot, dash, underscore. Keeps names safe in URLs and file names.
+PROJECT_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.\-]{0,119}$")
+
+
 # ---------------------------------------------------------------------------
 # Auth
 # ---------------------------------------------------------------------------
@@ -164,6 +190,7 @@ def login(body: LoginIn, repo: Repo, secret: Annotated[str, Depends(get_secret)]
     if is_legacy_hash(user["password_hash"]):
         fields["password_hash"] = hash_password(body.password)  # silent upgrade to bcrypt
     repo.update_user(user["id"], fields)
+    user = {**user, **fields}
     audit(repo, user, "login")
     return {"token": create_token(user, secret, settings.session_minutes), "user": public_user(user),
             "expires_in": settings.session_minutes * 60}
@@ -180,14 +207,18 @@ class ChangePasswordIn(BaseModel):
 
 
 @auth.post("/change-password")
-def change_password(body: ChangePasswordIn, user: User, repo: Repo):
+def change_password(body: ChangePasswordIn, user: User, repo: Repo, secret: Annotated[str, Depends(get_secret)]):
     if not verify_password(body.current_password, user.get("password_hash", "")):
         raise HTTPException(400, "Current password is incorrect.")
     if err := validate_new_password(body.new_password):
         raise HTTPException(400, err)
-    repo.update_user(user["id"], {"password_hash": hash_password(body.new_password)})
+    if body.new_password == body.current_password:
+        raise HTTPException(400, "The new password must be different from the current one.")
+    new_hash = hash_password(body.new_password)
+    repo.update_user(user["id"], {"password_hash": new_hash})
     audit(repo, user, "password_changed")
-    return {"ok": True}
+    # Other sessions of this user are signed out; this one gets a fresh token.
+    return {"ok": True, "token": create_token({**user, "password_hash": new_hash}, secret, settings.session_minutes)}
 
 
 # ---------------------------------------------------------------------------
@@ -223,8 +254,9 @@ class ProjectIn(BaseModel):
 def create_project(body: ProjectIn, admin: Admin, repo: Repo):
     name = body.project_name.strip()
     _check_master(body.master_type)
-    if not name:
-        raise HTTPException(400, "Project name is required.")
+    if not PROJECT_NAME.match(name):
+        raise HTTPException(400, "Use letters, numbers, spaces, '.', '-' or '_' (up to 120 characters), "
+                                 "starting with a letter or number.")
     if any(r["project_name"] == name for r in repo.list_projects()):
         raise HTTPException(409, "A project with this name already exists.")
     repo.create_project(name, body.master_type)
@@ -264,6 +296,8 @@ def get_summary(project: str, master: str, user: Access, repo: Repo):
     summary["input_fields"] = ws.input_fields(repo, project, master)
     if master == "Material Master":
         summary["storage_locations"] = len(repo.list_storage_locations(project))
+    runs = repo.list_runs(project, master)
+    summary["last_run"] = runs[0] if runs else None
     return summary
 
 
@@ -296,6 +330,33 @@ def save_mappings(project: str, master: str, body: MappingSaveIn, user: Access, 
     return {"saved": len(rows)}
 
 
+class CopyIn(BaseModel):
+    from_project: str
+
+
+@wsr.post("/mappings/copy")
+def copy_mappings(project: str, master: str, body: CopyIn, user: Access, repo: Repo):
+    """Copies every saved mapping of this master from another project (overwriting matching fields)."""
+    if body.from_project == project:
+        raise HTTPException(400, "Choose a different project to copy from.")
+    require_access(repo, user, body.from_project, master)
+    source = ws.mappings_for_master(repo, body.from_project, master)
+    if not source:
+        raise HTTPException(400, f"'{body.from_project}' has no saved {master} mappings.")
+    rows = [{k: m.get(k) for k in ("sap_structure", "view_name", "field_name", "is_mandatory", "mapping_type", "fixed_value")}
+            | {"project_name": project, "master_type": master} for m in source]
+    repo.upsert_mappings(rows)
+    audit(repo, user, "mappings_copied", project, master, {"from": body.from_project, "fields": len(rows)})
+    return {"copied": len(rows)}
+
+
+@wsr.get("/mappings/export")
+def export_mappings(project: str, master: str, user: Access, repo: Repo):
+    """Mapping specification workbook, for review and sign-off."""
+    return file_response(ws.mapping_spec(repo, project, master),
+                         f"{project}_{slug(master)}_Mapping_Spec.xlsx", XLSX)
+
+
 @wsr.get("/rules")
 def get_rules(project: str, master: str, user: Access, repo: Repo):
     rules = repo.list_rules(project, master)
@@ -313,10 +374,7 @@ def rules_template(project: str, master: str, user: Access, repo: Repo):
 
 @wsr.post("/rules/preview")
 async def rules_preview(project: str, master: str, user: Access, repo: Repo, file: UploadFile = File(...)):
-    try:
-        df = ws.read_excel_upload(await file.read())
-    except ws.ValidationError as e:
-        return JSONResponse({"detail": e.errors[0]["message"], "errors": e.errors}, status_code=422)
+    df = await read_excel(file)
     rows = ws.records(df)
     current = repo.list_rules(project, master)
     return {"columns": [str(c) for c in df.columns], "rows": rows,
@@ -324,15 +382,34 @@ async def rules_preview(project: str, master: str, user: Access, repo: Repo, fil
             "current_count": len(current)}
 
 
-class RulesSaveIn(BaseModel):
-    rows: list[dict[str, Any]]
-
-
 @wsr.put("/rules")
-def save_rules(project: str, master: str, body: RulesSaveIn, user: Access, repo: Repo):
-    repo.replace_rules(project, master, body.rows)
-    audit(repo, user, "rules_saved", project, master, {"rows": len(body.rows)})
-    return {"saved": len(body.rows)}
+async def save_rules(project: str, master: str, user: Access, repo: Repo, file: UploadFile = File(...)):
+    """Replaces the rules with the uploaded workbook. The file is sent again
+    (rather than the previewed rows as JSON) so large rule sets stay small on the wire."""
+    df = await read_excel(file)
+    check = ws.column_check(list(df.columns), ws.rules_template_columns(repo, project, master))
+    if check["missing"]:
+        raise HTTPException(422, f"Columns missing from the file: {', '.join(check['missing'])}. "
+                                 "Download the latest template.")
+    rows = ws.records(df)
+    repo.replace_rules(project, master, rows, user["username"])
+    audit(repo, user, "rules_saved", project, master, {"rows": len(rows), "file": file.filename})
+    return {"saved": len(rows)}
+
+
+@wsr.get("/rules/history")
+def rules_history(project: str, master: str, user: Access, repo: Repo):
+    return repo.list_rule_snapshots(project, master)
+
+
+@wsr.post("/rules/history/{snapshot_id}/restore")
+def restore_rules(project: str, master: str, snapshot_id: str, user: Access, repo: Repo):
+    snap = repo.get_rule_snapshot(snapshot_id)
+    if not snap or snap["project_name"] != project or snap["master_type"] != master:
+        raise HTTPException(404, "That rules version no longer exists.")
+    repo.replace_rules(project, master, snap["rules"], user["username"])
+    audit(repo, user, "rules_restored", project, master, {"snapshot": snapshot_id, "rows": len(snap["rules"])})
+    return {"restored": len(snap["rules"])}
 
 
 @wsr.get("/source-template")
@@ -343,20 +420,16 @@ def source_template(project: str, master: str, user: Access, repo: Repo):
 
 @wsr.post("/source/preview")
 async def source_preview(project: str, master: str, user: Access, repo: Repo, file: UploadFile = File(...)):
-    try:
-        df = ws.read_excel_upload(await file.read())
-    except ws.ValidationError as e:
-        return JSONResponse({"detail": e.errors[0]["message"], "errors": e.errors}, status_code=422)
+    df = await read_excel(file)
     return {"columns": [str(c) for c in df.columns], "rows": ws.records(df.head(200)), "total": len(df),
             "check": ws.column_check(list(df.columns), ws.source_template_columns(repo, project, master))}
 
 
 @wsr.post("/generate")
 async def generate(project: str, master: str, user: Access, repo: Repo, file: UploadFile = File(...)):
-    try:
-        df = ws.read_excel_upload(await file.read())
-    except ws.ValidationError as e:
-        return JSONResponse({"detail": e.errors[0]["message"], "errors": e.errors}, status_code=422)
+    df = await read_excel(file)
+    if df.empty:
+        raise HTTPException(400, "The source file has no data rows.")
     schema = load_schema(master)
     mappings = ws.mappings_for_master(repo, project, master)
     if not mappings:
@@ -370,10 +443,42 @@ async def generate(project: str, master: str, user: Access, repo: Repo, file: Up
                     "values are stored as numbers (e.g. '00' became 0) and may not match your source data. "
                     "Upload the rules file again.")
     result = report.to_dict()
+    filename = f"{project}_{slug(master)}_Migration_Payload.xml"
+    run_id = None
+    try:  # history is a convenience: never fail the generation because of it
+        run_id = repo.add_run({
+            "username": user["username"], "project_name": project, "master_type": master, "filename": filename,
+            "source_file": file.filename, "source_records": result["source_records"],
+            "total_rows": result["total_rows"], "warnings": len(result["warnings"]), "report": result,
+            "xml_gz": base64.b64encode(gzip.compress(xml.encode("utf-8"))).decode("ascii")})
+    except Exception:
+        log.exception("could not store generation run")
     audit(repo, user, "xml_generated", project, master,
           {"source_records": result["source_records"], "total_rows": result["total_rows"],
-           "warnings": len(result["warnings"])})
-    return {"filename": f"{project}_{slug(master)}_Migration_Payload.xml", "report": result, "xml": xml}
+           "warnings": len(result["warnings"]), "run_id": run_id})
+    return {"filename": filename, "report": result, "xml": xml, "run_id": run_id}
+
+
+@wsr.get("/runs")
+def list_runs(project: str, master: str, user: Access, repo: Repo):
+    return repo.list_runs(project, master)
+
+
+@wsr.get("/runs/{run_id}")
+def get_run(project: str, master: str, run_id: str, user: Access, repo: Repo):
+    run = repo.get_run(run_id)
+    if not run or run["project_name"] != project or run["master_type"] != master:
+        raise HTTPException(404, "That run no longer exists.")
+    return {k: v for k, v in run.items() if k != "xml_gz"}
+
+
+@wsr.get("/runs/{run_id}/xml")
+def download_run(project: str, master: str, run_id: str, user: Access, repo: Repo):
+    run = repo.get_run(run_id)
+    if not run or run["project_name"] != project or run["master_type"] != master:
+        raise HTTPException(404, "That run no longer exists.")
+    xml = gzip.decompress(base64.b64decode(run["xml_gz"]))
+    return file_response(xml, run["filename"], "application/xml")
 
 
 # ---------------------------------------------------------------------------
@@ -519,8 +624,9 @@ async def admin_sloc_upload(project: str, a: Admin, repo: Repo, file: UploadFile
     import io
 
     import pandas as pd
+    data = await read_upload(file)
     try:
-        df = pd.read_csv(io.BytesIO(await file.read()), dtype=str)
+        df = pd.read_csv(io.BytesIO(data), dtype=str)
     except Exception as exc:
         raise HTTPException(400, f"Could not read the CSV: {exc}")
     if "Plant Code" not in df.columns or "Storage Location Code" not in df.columns:
@@ -552,6 +658,20 @@ def admin_audit(a: Admin, repo: Repo, limit: int = 200):
 # ---------------------------------------------------------------------------
 app = FastAPI(title="Expound Master Data Hub API", version="2.0.0",
               docs_url="/api/docs", openapi_url="/api/openapi.json")
+# Payloads compress ~10x, which keeps them well under Vercel's 4.5 MB response limit.
+app.add_middleware(GZipMiddleware, minimum_size=1024)
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "same-origin")
+    response.headers.setdefault("Cache-Control", "no-store")
+    return response
+
+
 if settings.cors_origins:
     app.add_middleware(CORSMiddleware, allow_origins=list(settings.cors_origins),
                        allow_methods=["*"], allow_headers=["*"])

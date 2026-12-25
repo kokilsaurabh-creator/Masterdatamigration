@@ -17,7 +17,9 @@ alter table field_mappings drop column if exists master_type;
 alter table field_mappings add constraint field_mappings_project_name_sap_structure_field_name_key
   unique (project_name, sap_structure, field_name);
 
-drop function if exists replace_project_rules(text, text, jsonb);
--- app_users.failed_attempts, project_fixed_rules.id and audit_log are left in
+drop function if exists replace_project_rules(text, text, jsonb, text);
+drop function if exists add_generation_run(jsonb);
+-- app_users.failed_attempts, project_fixed_rules.id, audit_log, rule_snapshots and
+-- generation_runs are left in
 -- place: they are harmless to the old app and keep the audit history.
 commit;

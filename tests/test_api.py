@@ -129,7 +129,8 @@ def test_end_to_end_customer_generation(client):
     prev = client.post(f"{base}/rules/preview", headers=admin,
                        files={"file": ("r.xlsx", xlsx([rule_row]), "application/octet-stream")}).json()
     assert prev["check"]["missing"] == []
-    assert client.put(f"{base}/rules", headers=admin, json={"rows": prev["rows"]}).json() == {"saved": 1}
+    assert client.put(f"{base}/rules", headers=admin,
+                      files={"file": ("r.xlsx", xlsx([rule_row]), "application/octet-stream")}).json() == {"saved": 1}
 
     src = xlsx([{"Customer Number": "C-1", "Company Code": 1000}, {"Customer Number": "C-2", "Company Code": 1000}])
     r = client.post(f"{base}/generate", headers=admin, files={"file": ("s.xlsx", src, "application/octet-stream")})
@@ -197,3 +198,138 @@ def test_rules_saved_as_numbers_are_flagged(client, repo):
     repo.replace_rules("Alpha", "Customer Master", [{"Division": "00", "Company Code": "1000"}])
     s = client.get("/api/projects/Alpha/masters/Customer Master/summary", headers=admin).json()
     assert s["rules_numeric_keys"] == []
+
+
+# ---------------------------------------------------------------------------
+# helpers for the newer endpoints
+# ---------------------------------------------------------------------------
+def _map_general_data(client, headers, project="Alpha", master="Customer Master", rule_field=True):
+    base = f"/api/projects/{project}/masters/{master}"
+    gen = next(v for v in client.get(f"{base}/schema", headers=headers).json()["views"] if v["name"] == "General Data")
+    items = []
+    for f in gen["fields"]:
+        if f["description"] in ("Customer Number", "Supplier", "Vendor Code"):
+            t = "Based on User Input"
+        elif f["is_mandatory"]:
+            t = "Based on Fixed Rules" if rule_field else "Fixed Values"
+        else:
+            t = "Keep Blank"
+        items.append({"field_name": f["description"], "mapping_type": t, "fixed_value": "FX" if t == "Fixed Values" else None})
+    r = client.put(f"{base}/mappings", headers=headers, json={"view": "General Data", "items": items})
+    assert r.status_code == 200, r.text
+    return base
+
+
+def test_password_change_signs_out_other_sessions(client):
+    first = login(client, "pranjali", "User1234")
+    second = login(client, "pranjali", "User1234")
+    r = client.post("/api/auth/change-password", headers=second,
+                    json={"current_password": "User1234", "new_password": "Changed99"})
+    assert r.status_code == 200
+    assert client.get("/api/auth/me", headers=first).status_code == 401
+    fresh = {"Authorization": f"Bearer {r.json()['token']}"}
+    assert client.get("/api/auth/me", headers=fresh).status_code == 200
+
+
+def test_admin_reset_signs_user_out(client, repo):
+    user = login(client, "pranjali", "User1234")
+    admin = login(client, "admin", "Kokil@4242")
+    uid = repo.get_user_by_username("pranjali")["id"]
+    client.post(f"/api/admin/users/{uid}/reset-password", headers=admin, json={"new_password": "Reset1234"})
+    assert client.get("/api/auth/me", headers=user).status_code == 401
+
+
+def test_legacy_login_token_survives_hash_upgrade(client):
+    h = login(client, "admin", "Kokil@4242")  # this login upgrades the stored hash
+    assert client.get("/api/auth/me", headers=h).status_code == 200
+
+
+def test_project_name_rules(client):
+    admin = login(client, "admin", "Kokil@4242")
+    for bad in ["../x", "a/b", "-lead", "x" * 121, ""]:
+        assert client.post("/api/projects", headers=admin, json={"project_name": bad, "master_type": "Material Master"}).status_code in (400, 422), bad
+    assert client.post("/api/projects", headers=admin, json={"project_name": "EU Rollout_2026.v2", "master_type": "Material Master"}).status_code == 201
+    assert client.post("/api/projects", headers=admin, json={"project_name": "Alpha", "master_type": "Material Master"}).status_code == 409
+
+
+def test_upload_limits(client):
+    admin = login(client, "admin", "Kokil@4242")
+    base = _map_general_data(client, admin)
+    object.__setattr__(main.settings, "max_upload_mb", 0.001)
+    big = xlsx([{"Customer Number": f"C{i}"} for i in range(200)])
+    assert client.post(f"{base}/source/preview", headers=admin, files={"file": ("s.xlsx", big, "x")}).status_code == 413
+    object.__setattr__(main.settings, "max_upload_mb", 4.0)
+    assert client.post(f"{base}/source/preview", headers=admin, files={"file": ("s.xlsx", b"", "x")}).status_code == 400
+    assert client.post(f"{base}/source/preview", headers=admin, files={"file": ("s.xlsx", b"not excel", "x")}).status_code == 422
+    buf = io.BytesIO()
+    pd.DataFrame(columns=["Customer Number"]).to_excel(buf, index=False)
+    empty = buf.getvalue()
+    r = client.post(f"{base}/generate", headers=admin, files={"file": ("s.xlsx", empty, "x")})
+    assert r.status_code == 400 and "no data rows" in r.json()["detail"]
+
+
+def test_rules_require_template_columns_and_keep_history(client):
+    admin = login(client, "admin", "Kokil@4242")
+    base = _map_general_data(client, admin)
+    cols = list(pd.read_excel(io.BytesIO(client.get(f"{base}/rules/template", headers=admin).content)).columns)
+    r = client.put(f"{base}/rules", headers=admin, files={"file": ("r.xlsx", xlsx([{"Company Code": "1000"}]), "x")})
+    assert r.status_code == 422 and "missing" in r.json()["detail"]
+
+    v1 = [{c: "" for c in cols} | {"Company Code": "1000", cols[-1]: "FIRST"}]
+    v2 = [{c: "" for c in cols} | {"Company Code": "1000", cols[-1]: "SECOND"}]
+    for rows in (v1, v2):
+        assert client.put(f"{base}/rules", headers=admin, files={"file": ("r.xlsx", xlsx(rows), "x")}).status_code == 200
+    hist = client.get(f"{base}/rules/history", headers=admin).json()
+    assert len(hist) == 1 and hist[0]["row_count"] == 1 and hist[0]["username"] == "admin"
+    assert client.post(f"{base}/rules/history/{hist[0]['id']}/restore", headers=admin).json() == {"restored": 1}
+    assert client.get(f"{base}/rules", headers=admin).json()["rows"][0][cols[-1]] == "FIRST"
+    assert len(client.get(f"{base}/rules/history", headers=admin).json()) == 2  # restoring snapshots the current set too
+
+
+def test_generation_runs_are_kept_and_downloadable(client):
+    admin = login(client, "admin", "Kokil@4242")
+    base = _map_general_data(client, admin, rule_field=False)
+    src = xlsx([{"Customer Number": "C-77"}])
+    gen = client.post(f"{base}/generate", headers=admin, files={"file": ("src.xlsx", src, "x")}).json()
+    runs = client.get(f"{base}/runs", headers=admin).json()
+    assert runs[0]["id"] == gen["run_id"] and runs[0]["total_rows"] == gen["report"]["total_rows"]
+    dl = client.get(f"{base}/runs/{gen['run_id']}/xml", headers=admin)
+    assert dl.status_code == 200 and dl.text == gen["xml"]
+    assert client.get(f"{base}/summary", headers=admin).json()["last_run"]["id"] == gen["run_id"]
+    # another master can't read this run
+    assert client.get(f"/api/projects/Alpha/masters/Vendor Master/runs/{gen['run_id']}/xml", headers=admin).status_code == 404
+
+
+def test_copy_mappings_between_projects_respects_access(client, repo):
+    admin = login(client, "admin", "Kokil@4242")
+    _map_general_data(client, admin, project="Alpha")
+    r = client.post("/api/projects/Beta/masters/Customer Master/mappings/copy", headers=admin, json={"from_project": "Alpha"})
+    assert r.status_code == 200 and r.json()["copied"] > 0
+    a = client.get("/api/projects/Alpha/masters/Customer Master/mappings", headers=admin).json()
+    b = client.get("/api/projects/Beta/masters/Customer Master/mappings", headers=admin).json()
+    assert sorted((m["field_name"], m["mapping_type"]) for m in a) == sorted((m["field_name"], m["mapping_type"]) for m in b)
+
+    uid = repo.get_user_by_username("pranjali")["id"]
+    client.post("/api/admin/permissions", headers=admin, json={"user_id": uid, "projects": ["Beta"], "masters": ["Customer Master"]})
+    user = login(client, "pranjali", "User1234")
+    r = client.post("/api/projects/Beta/masters/Customer Master/mappings/copy", headers=user, json={"from_project": "Alpha"})
+    assert r.status_code == 403  # no access to the source project
+
+
+def test_mapping_spec_export(client):
+    admin = login(client, "admin", "Kokil@4242")
+    base = _map_general_data(client, admin)
+    r = client.get(f"{base}/mappings/export", headers=admin)
+    assert r.status_code == 200
+    book = pd.read_excel(io.BytesIO(r.content), sheet_name=None)
+    assert set(book) == {"About", "Field Mapping", "Summary"}
+    fm = book["Field Mapping"]
+    gd = fm[(fm["SAP View"] == "General Data") & (fm["Field Description"] == "Customer Number")]
+    assert list(gd["Mapping Logic"]) == ["Based on User Input"]
+
+
+def test_responses_are_compressed_and_hardened(client):
+    admin = login(client, "admin", "Kokil@4242")
+    r = client.get("/api/projects/Alpha/masters/Customer Master/schema", headers={**admin, "Accept-Encoding": "gzip"})
+    assert r.headers.get("content-encoding") == "gzip"
+    assert r.headers["x-content-type-options"] == "nosniff" and r.headers["cache-control"] == "no-store"

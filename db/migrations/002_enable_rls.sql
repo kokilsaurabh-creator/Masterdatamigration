@@ -11,4 +11,6 @@ alter table field_mappings               enable row level security;
 alter table project_fixed_rules          enable row level security;
 alter table "PlantStorageLocationMapping" enable row level security;
 alter table audit_log                    enable row level security;
+alter table rule_snapshots               enable row level security;
+alter table generation_runs              enable row level security;
 commit;

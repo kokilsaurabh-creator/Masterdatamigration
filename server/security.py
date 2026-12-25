@@ -42,9 +42,16 @@ def validate_new_password(password: str) -> str | None:
     return None
 
 
+def password_version(password_hash: str) -> str:
+    """Short fingerprint of the stored hash. Tokens carry it, so changing or
+    resetting a password signs out every existing session of that user."""
+    return hashlib.sha256((password_hash or "").encode("utf-8")).hexdigest()[:16]
+
+
 def create_token(user: dict, secret: str, minutes: int) -> str:
     now = datetime.now(timezone.utc)
     payload = {"sub": str(user["id"]), "username": user["username"], "role": user.get("role", "User"),
+               "pwv": password_version(user.get("password_hash", "")),
                "iat": now, "exp": now + timedelta(minutes=minutes)}
     return jwt.encode(payload, secret, algorithm="HS256")
 

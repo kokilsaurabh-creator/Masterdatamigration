@@ -12,6 +12,8 @@ from datetime import datetime, timezone
 from typing import Any, Protocol
 
 PAGE = 1000
+SNAPSHOTS_KEPT = 10   # previous rule sets kept per project/master (same in SQL)
+RUNS_KEPT = 20        # generated payloads kept per project/master (same in SQL)
 
 
 class Repository(Protocol):
@@ -31,7 +33,13 @@ class Repository(Protocol):
     def list_mappings(self, project: str, master: str) -> list[dict]: ...
     def upsert_mappings(self, rows: list[dict]) -> None: ...
     def list_rules(self, project: str, master: str) -> list[dict]: ...
-    def replace_rules(self, project: str, master: str, rules: list[dict]) -> None: ...
+    def replace_rules(self, project: str, master: str, rules: list[dict], username: str | None = None) -> None: ...
+    def list_rule_snapshots(self, project: str, master: str) -> list[dict]: ...
+    def get_rule_snapshot(self, snapshot_id: Any) -> dict | None: ...
+    # generation runs
+    def add_run(self, run: dict) -> Any: ...
+    def list_runs(self, project: str, master: str) -> list[dict]: ...
+    def get_run(self, run_id: Any) -> dict | None: ...
     # storage locations
     def list_storage_locations(self, project: str) -> list[dict]: ...
     def add_storage_locations(self, rows: list[dict]) -> None: ...
@@ -115,10 +123,32 @@ class SupabaseRepository:
                          .eq("project_name", project).eq("master_type", master).order("id"))
         return [r["rule_data"] for r in rows]
 
-    def replace_rules(self, project, master, rules):
-        # One transaction in Postgres: either all new rules are saved or none.
-        self.db.rpc("replace_project_rules",
-                    {"p_project": project, "p_master": master, "p_rules": rules}).execute()
+    def replace_rules(self, project, master, rules, username=None):
+        # One transaction in Postgres: the current rules are snapshotted, then
+        # replaced. Either all new rules are saved or none.
+        self.db.rpc("replace_project_rules", {"p_project": project, "p_master": master,
+                                              "p_rules": rules, "p_username": username}).execute()
+
+    def list_rule_snapshots(self, project, master):
+        return self._t("rule_snapshots").select("id, at, username, row_count") \
+            .eq("project_name", project).eq("master_type", master).order("id", desc=True).execute().data or []
+
+    def get_rule_snapshot(self, snapshot_id):
+        res = self._t("rule_snapshots").select("*").eq("id", snapshot_id).limit(1).execute()
+        return res.data[0] if res.data else None
+
+    def add_run(self, run):
+        res = self.db.rpc("add_generation_run", {"p_run": run}).execute()
+        return res.data
+
+    def list_runs(self, project, master):
+        return self._t("generation_runs").select(
+            "id, at, username, filename, source_records, total_rows, warnings") \
+            .eq("project_name", project).eq("master_type", master).order("id", desc=True).execute().data or []
+
+    def get_run(self, run_id):
+        res = self._t("generation_runs").select("*").eq("id", run_id).limit(1).execute()
+        return res.data[0] if res.data else None
 
     # storage locations
     def list_storage_locations(self, project):
@@ -148,6 +178,8 @@ class MemoryRepository:
         self.rules: dict[tuple[str, str], list[dict]] = {}
         self.slocs: list[dict] = []
         self.audit: list[dict] = []
+        self.snapshots: list[dict] = []
+        self.runs: list[dict] = []
         self._ids = itertools.count(1)
 
     def get_user_by_username(self, username):
@@ -206,8 +238,37 @@ class MemoryRepository:
     def list_rules(self, project, master):
         return [dict(r) for r in self.rules.get((project, master), [])]
 
-    def replace_rules(self, project, master, rules):
+    def replace_rules(self, project, master, rules, username=None):
+        current = self.rules.get((project, master), [])
+        if current:
+            self.snapshots.append({"id": next(self._ids), "at": _now(), "username": username, "project_name": project,
+                                   "master_type": master, "row_count": len(current), "rules": [dict(r) for r in current]})
+            keep = [x for x in self.snapshots if (x["project_name"], x["master_type"]) == (project, master)][-SNAPSHOTS_KEPT:]
+            self.snapshots = [x for x in self.snapshots if (x["project_name"], x["master_type"]) != (project, master)] + keep
         self.rules[(project, master)] = [dict(r) for r in rules]
+
+    def list_rule_snapshots(self, project, master):
+        return [{k: x[k] for k in ("id", "at", "username", "row_count")} for x in reversed(self.snapshots)
+                if (x["project_name"], x["master_type"]) == (project, master)]
+
+    def get_rule_snapshot(self, snapshot_id):
+        return next((dict(x) for x in self.snapshots if str(x["id"]) == str(snapshot_id)), None)
+
+    def add_run(self, run):
+        row = {"id": next(self._ids), "at": _now(), **run}
+        self.runs.append(row)
+        key = (run["project_name"], run["master_type"])
+        keep = [r for r in self.runs if (r["project_name"], r["master_type"]) == key][-RUNS_KEPT:]
+        self.runs = [r for r in self.runs if (r["project_name"], r["master_type"]) != key] + keep
+        return row["id"]
+
+    def list_runs(self, project, master):
+        cols = ("id", "at", "username", "filename", "source_records", "total_rows", "warnings")
+        return [{k: r.get(k) for k in cols} for r in reversed(self.runs)
+                if (r["project_name"], r["master_type"]) == (project, master)]
+
+    def get_run(self, run_id):
+        return next((dict(r) for r in self.runs if str(r["id"]) == str(run_id)), None)
 
     def list_storage_locations(self, project):
         return [dict(s) for s in self.slocs if s["project_name"] == project]

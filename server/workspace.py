@@ -179,3 +179,56 @@ def records(df: pd.DataFrame) -> list[dict]:
 def column_check(columns: list[str], expected: list[str]) -> dict:
     cols = [str(c) for c in columns]
     return {"missing": [c for c in expected if c not in cols], "extra": [c for c in cols if c not in expected]}
+
+
+def mapping_spec(repo, project: str, master: str) -> bytes:
+    """Excel mapping specification: one row per SAP field with its mapping, plus a summary sheet."""
+    from openpyxl.styles import Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    schema = load_schema(master)
+    saved = {(m["view_name"], m["field_name"]): m for m in mappings_for_master(repo, project, master)}
+    rows = []
+    for view, fields in schema.items():
+        db_view, struct = get_legacy_view_info(view)
+        seen = set()
+        for f in fields:
+            desc = f.get("description", f.get("field_name", ""))
+            if desc in seen:
+                continue
+            seen.add(desc)
+            m = saved.get((db_view, desc), {})
+            rows.append({
+                "SAP View": view, "SAP Structure": struct, "Field Code": f.get("field_name", ""),
+                "Field Description": desc, "Mandatory": "Yes" if f.get("is_mandatory") else "No",
+                "Data Type": f.get("data_type", ""), "Length": f.get("length", ""),
+                "Mapping Logic": m.get("mapping_type", "Blank (Default)"),
+                "Fixed Value": m.get("fixed_value") or "",
+            })
+    summary = mapping_summary(repo, project, master)
+    summary_rows = [{"SAP View": v["name"], "Fields": v["fields"], "Configured": v["configured"],
+                     "Mandatory": v["mandatory"], "Mandatory Mapped": v["mandatory_mapped"]} for v in summary["views"]]
+
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        for name, data in (("Field Mapping", rows), ("Summary", summary_rows)):
+            df = pd.DataFrame(data)
+            df.to_excel(writer, index=False, sheet_name=name)
+            sheet = writer.sheets[name]
+            for cell in sheet[1]:
+                cell.font = Font(bold=True, color="FFFFFF")
+                cell.fill = PatternFill("solid", fgColor="0056B3")
+            for i, col in enumerate(df.columns, start=1):
+                width = max([len(str(col))] + [len(str(v)) for v in df[col].head(500)]) + 2
+                sheet.column_dimensions[get_column_letter(i)].width = min(max(width, 10), 60)
+            sheet.freeze_panes = "A2"
+            sheet.auto_filter.ref = sheet.dimensions
+        info = writer.book.create_sheet("About", 0)
+        for r in ([("Project", project), ("Master", master), ("Fields", len(rows)),
+                   ("Mandatory mapped", f"{summary['totals']['mandatory_mapped']} / {summary['totals']['mandatory']}")]):
+            info.append(r)
+        info.column_dimensions["A"].width = 20
+        info.column_dimensions["B"].width = 40
+        for c in info["A"]:
+            c.font = Font(bold=True)
+    return buf.getvalue()
