@@ -51,8 +51,10 @@ export function Rules({ project, master, base }: { project: string; master: stri
   const currentColumns = rules.data?.columns ?? [];
   const tableColumns = Array.from(new Set([...currentColumns, ...Object.keys(rules.data?.rows[0] ?? {})]));
 
+  const stale = summary.data!.rules_numeric_keys ?? [];
   return (
     <div className="stack">
+      {stale.length > 0 && <Alert kind="warn" title="Please upload your rules file again">These rules were saved before leading zeros were kept, so {stale.join(", ")} values are stored as numbers ("00" became 0). They may no longer match your source data until you upload the rules file again.</Alert>}
       <div className="card">
         <div className="card-head">
           <div><h2>Upload a rules dataset</h2><p>Each row says: for records matching these key values, use these field values. Blank keys match anything; the first matching row wins.</p></div>

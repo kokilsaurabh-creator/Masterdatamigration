@@ -9,7 +9,7 @@ export interface ViewSummary { name: string; fields: number; mandatory: number; 
 export interface Summary {
   views: ViewSummary[];
   totals: { fields: number; mandatory: number; mandatory_mapped: number; configured: number };
-  rules_count: number; rule_fields: string[]; input_fields: string[]; storage_locations?: number;
+  rules_count: number; rules_numeric_keys: string[]; rule_fields: string[]; input_fields: string[]; storage_locations?: number;
 }
 export interface ColumnCheck { missing: string[]; extra: string[] }
 export interface Preview { columns: string[]; rows: Record<string, unknown>[]; check: ColumnCheck; total?: number; current_count?: number }

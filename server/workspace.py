@@ -137,12 +137,29 @@ def excel_template(columns: list[str], sheet: str) -> bytes:
 
 
 def read_excel_upload(data: bytes) -> pd.DataFrame:
-    """Reads an uploaded workbook the way the dashboard did (first sheet, blanks -> '')."""
+    """Reads the first sheet of an uploaded workbook with every cell as text.
+
+    The original app let pandas guess types, which turned text such as '00'
+    (Division) or '0100' (Company Code) into numbers and lost the leading
+    zeros. Reading as text keeps exactly what is in the cell. Empty cells and
+    the usual NA markers still become '' as before.
+    """
     try:
-        df = pd.read_excel(io.BytesIO(data))
+        df = pd.read_excel(io.BytesIO(data), dtype=str)
     except Exception as exc:  # pandas raises many types for bad files
         raise ValidationError([{"field": None, "message": f"Could not read the Excel file: {exc}"}]) from exc
     return df.astype(object).fillna("")
+
+
+def numeric_rule_columns(rules: list[dict], master: str) -> list[str]:
+    """Key columns holding numbers in rules saved before the leading-zero fix.
+
+    Such rules were read with type guessing, so '00' was stored as 0. They no
+    longer match source values like '00' and should be uploaded again.
+    """
+    keys = get_master_config(master).rule_keys
+    return [k for k in keys
+            if any(isinstance(r.get(k), (int, float)) and not isinstance(r.get(k), bool) for r in rules)]
 
 
 def _json_safe(v):

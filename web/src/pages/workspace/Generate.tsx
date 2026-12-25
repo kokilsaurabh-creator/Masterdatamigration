@@ -8,6 +8,7 @@ const WARNING_TITLES: Record<string, string> = {
   no_plant_dc: "Records skipped: no Plant / Distribution Channel rule for the Sales Organization",
   no_dc_division: "Records skipped: no Distribution Channel / Division rule for the Sales Organization",
   no_storage_location: "Records skipped: no Storage Location mapped to the Plant",
+  rules_need_reupload: "Rules dataset needs to be uploaded again",
 };
 
 export function Generate({ project, master, base }: { project: string; master: string; base: string }) {
@@ -44,6 +45,7 @@ export function Generate({ project, master, base }: { project: string; master: s
       </div>
 
       {mappingIncomplete && <Alert kind="warn" title="Field mapping isn't complete">{totals!.mandatory - totals!.mandatory_mapped} mandatory fields are still unmapped, so they'll be blank in the payload. <a href="#" onClick={(e) => { e.preventDefault(); nav(`${base}/mapping`); }}>Finish mapping</a></Alert>}
+      {(summary.data?.rules_numeric_keys.length ?? 0) > 0 && <Alert kind="warn" title="Rules need to be uploaded again">They were saved before leading zeros were kept, so {summary.data!.rules_numeric_keys.join(", ")} may not match. <a href="#" onClick={(e) => { e.preventDefault(); nav(`${base}/rules`); }}>Upload rules</a></Alert>}
       {rulesMissing && <Alert kind="warn" title="No rules loaded">Fields set to "Based on Fixed Rules" will be blank. <a href="#" onClick={(e) => { e.preventDefault(); nav(`${base}/rules`); }}>Upload rules</a></Alert>}
 
       <div className="card">

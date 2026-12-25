@@ -167,3 +167,33 @@ def test_storage_locations_upload(client, repo):
     csv = b"Plant Code,Storage Location Code\np100,sl01\nP100,SL01\nP200,SL02\n,\n"
     r = client.post("/api/admin/projects/Beta/storage-locations", headers=admin, files={"file": ("s.csv", csv, "text/csv")})
     assert r.json() == {"processed": 4, "added": 2}
+
+
+def test_leading_zeros_kept_from_excel(client, repo):
+    """'00' / '0100' typed as text in Excel must reach the XML unchanged."""
+    admin = login(client, "admin", "Kokil@4242")
+    base = "/api/projects/Alpha/masters/Customer Master"
+    gen = next(v for v in client.get(f"{base}/schema", headers=admin).json()["views"] if v["name"] == "General Data")
+    items = [{"field_name": f["description"],
+              "mapping_type": "Based on User Input" if f["description"] == "Customer Number" or f["is_mandatory"]
+              else "Keep Blank"} for f in gen["fields"]]
+    assert client.put(f"{base}/mappings", headers=admin, json={"view": "General Data", "items": items}).status_code == 200
+
+    rows = [{"Customer Number": "0000012345", "BP Grouping": "0001", "Company Code": 1000}]
+    prev = client.post(f"{base}/source/preview", headers=admin,
+                       files={"file": ("s.xlsx", xlsx(rows), "application/octet-stream")}).json()
+    assert prev["rows"][0]["Customer Number"] == "0000012345"
+    assert prev["rows"][0]["Company Code"] == "1000"  # real numbers still read cleanly
+    body = client.post(f"{base}/generate", headers=admin,
+                       files={"file": ("s.xlsx", xlsx(rows), "application/octet-stream")}).json()
+    assert ">0000012345<" in body["xml"] and ">0001<" in body["xml"]
+
+
+def test_rules_saved_as_numbers_are_flagged(client, repo):
+    admin = login(client, "admin", "Kokil@4242")
+    repo.replace_rules("Alpha", "Customer Master", [{"Division": 0, "Company Code": "1000"}])  # pre-fix data
+    s = client.get("/api/projects/Alpha/masters/Customer Master/summary", headers=admin).json()
+    assert s["rules_numeric_keys"] == ["Division"]
+    repo.replace_rules("Alpha", "Customer Master", [{"Division": "00", "Company Code": "1000"}])
+    s = client.get("/api/projects/Alpha/masters/Customer Master/summary", headers=admin).json()
+    assert s["rules_numeric_keys"] == []

@@ -257,7 +257,9 @@ def get_schema(project: str, master: str, user: Access):
 @wsr.get("/summary")
 def get_summary(project: str, master: str, user: Access, repo: Repo):
     summary = ws.mapping_summary(repo, project, master)
-    summary["rules_count"] = len(repo.list_rules(project, master))
+    rules = repo.list_rules(project, master)
+    summary["rules_count"] = len(rules)
+    summary["rules_numeric_keys"] = ws.numeric_rule_columns(rules, master)
     summary["rule_fields"] = ws.rule_fields(repo, project, master)
     summary["input_fields"] = ws.input_fields(repo, project, master)
     if master == "Material Master":
@@ -362,6 +364,11 @@ async def generate(project: str, master: str, user: Access, repo: Repo, file: Up
     rules = repo.list_rules(project, master)
     slocs = repo.list_storage_locations(project) if master == "Material Master" else []
     xml, report = engine.generate_payload(master, df, mappings, rules, schema, slocs)
+    if stale := ws.numeric_rule_columns(rules, master):
+        report.warn("rules_need_reupload", "-",
+                    f"The rules dataset was uploaded before the leading-zero fix, so {', '.join(stale)} "
+                    "values are stored as numbers (e.g. '00' became 0) and may not match your source data. "
+                    "Upload the rules file again.")
     result = report.to_dict()
     audit(repo, user, "xml_generated", project, master,
           {"source_records": result["source_records"], "total_rows": result["total_rows"],

@@ -22,13 +22,13 @@
 ### Found during the work
 - **Five SAP structures are shared between masters, not two.** Customer and Vendor share `S_CUST_GEN`, `S_CUST_COMPANY`, `S_TAX_NUMBERS` and `S_WITHHOLDING_TAX_DATA`. **Customer and Material share `S_MLAN`** (Tax Classification). The migration copies each shared row to every master that uses it, then keeps them separate.
 - **A second Customer sheet was silently dropped:** "Contact Internat. Addr. Vers.", from the same `". "` split bug as Additional Addresses. Both are fixed and covered by regression tests.
-- **Leading zeros are lost (not fixed yet, needs your OK).** Uploaded Excel files are read with type guessing, so the text `00` becomes `0`. Division `00`, Distribution Channel `01` and padded customer numbers all lose their zeros in the XML today. The fix is to read every cell as text, which changes the output, so it waits for approval.
+- **Leading zeros were lost. Fixed.** Uploaded Excel files are now read with every cell as text, so `00`, `0100` and `0000012345` reach the XML unchanged. Rules uploaded before the fix store those values as numbers. The app flags this on the Rules and Generate pages and asks you to upload the rules file again.
 - **Wildcard expansion order isn't fixed.** Records produced from a `*` come out in an arbitrary order that can differ between runs. SAP doesn't care about row order, but a fixed order would make runs repeatable. This is a small change that also waits for approval.
 - 2.2 item 6, fields with the same description, turned out to be **by design**. XML columns are keyed by description, so those fields would carry the same value anyway.
 
 ### Still to do
 1. Run `001_revamp.sql` in Supabase, set the Vercel env vars, and deploy.
-2. Decide on the two open behaviour fixes above.
+2. Decide on the open behaviour fix above (fixed wildcard order). After deploying, upload each project's rules file again.
 3. Retire the Streamlit app (`app.py`, `ui/`), then run `002_enable_rls.sql`.
 4. Later options: copy mappings between projects, rule-set version history, a history of past XML runs.
 
