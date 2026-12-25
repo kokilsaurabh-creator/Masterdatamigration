@@ -13,7 +13,28 @@ import pytest
 from core import engine
 from core.masters import (MAPPING_TYPES, MASTER_TYPES, get_legacy_view_info, get_master_config,
                           load_schema, template_path, valid_db_views)
+from tests.legacy import legacy_engine
 from tests.legacy.legacy_engine import run_legacy
+
+
+class _InsertionOrderedSet(dict):
+    """Drop-in for set() inside the legacy oracle.
+
+    Intentional fix: the original built '*' expansions in a plain set, whose
+    iteration order varies between runs. On header sheets (Basic Data,
+    General Data) only the first row per key is kept, so even the content of
+    the output could change from run to run. The new engine uses rule order.
+    Giving the oracle an insertion-ordered set makes it follow rule order too,
+    so everything else can still be compared byte for byte.
+    """
+    def __init__(self, items=()):
+        super().__init__((i, None) for i in items)
+
+    def add(self, item):
+        self[item] = None
+
+
+legacy_engine.set = _InsertionOrderedSet
 
 SEEDS = range(12)
 

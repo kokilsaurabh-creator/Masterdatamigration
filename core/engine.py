@@ -46,6 +46,8 @@ class GenerationReport:
     rules_loaded: int = 0
     rows_per_sheet: dict[str, int] = field(default_factory=dict)
     warnings: list[Warning_] = field(default_factory=list)
+    # {sheet: {"missing_mandatory": {field: rows}, "too_long": {field: {...}}}}
+    quality: dict[str, dict] = field(default_factory=dict)
 
     def warn(self, code: str, record: Any, message: str) -> None:
         self.warnings.append(Warning_(code=code, record=str(record), message=message))
@@ -58,6 +60,7 @@ class GenerationReport:
             "rows_per_sheet": dict(self.rows_per_sheet),
             "total_rows": sum(self.rows_per_sheet.values()),
             "warnings": [w.__dict__ for w in self.warnings],
+            "quality": self.quality,
         }
 
 
@@ -122,11 +125,19 @@ def sheet_name_for_view(view_name: str, schema: dict | None = None) -> str:
 # ---------------------------------------------------------------------------
 # 1-2. Wildcard expansion
 # ---------------------------------------------------------------------------
-def _expand_pair(record: dict, rules: list[dict], key_a: str, key_b: str) -> set[tuple[str, str]]:
+def _is_wild(record: dict, key: str) -> bool:
+    """'*' in a cell, ignoring surrounding spaces (the original needed an exact '*')."""
+    v = record.get(key)
+    return isinstance(v, str) and v.strip() == "*"
+
+
+def _expand_pair(record: dict, rules: list[dict], key_a: str, key_b: str) -> list[tuple[str, str]]:
     sales_org = normalize_val(record.get("Sales Organization", ""))
     rec_a = normalize_val(record.get(key_a, ""))
     rec_b = normalize_val(record.get(key_b, ""))
-    combos: set[tuple[str, str]] = set()
+    # Ordered by first appearance in the rules. The original used a set, whose
+    # order changed from run to run; a fixed order makes runs repeatable.
+    combos: dict[tuple[str, str], None] = {}
     for rule in rules:
         if normalize_val(rule.get("Sales Organization", "")) != sales_org:
             continue
@@ -136,8 +147,8 @@ def _expand_pair(record: dict, rules: list[dict], key_a: str, key_b: str) -> set
             continue
         if rec_b != "*" and rec_b != r_b:
             continue
-        combos.add((r_a, r_b))
-    return combos
+        combos[(r_a, r_b)] = None
+    return list(combos)
 
 
 def expand_sales_wildcards(records: list[dict], rules: list[dict], cfg: MasterConfig,
@@ -146,7 +157,7 @@ def expand_sales_wildcards(records: list[dict], rules: list[dict], cfg: MasterCo
     Each '*' is replaced by every combination found in the rules for the record's Sales Org."""
     out: list[dict] = []
     for rec in records:
-        if cfg.name == "Material Master" and (rec.get("Plant") == "*" or rec.get("Distribution Channel") == "*"):
+        if cfg.name == "Material Master" and (_is_wild(rec, "Plant") or _is_wild(rec, "Distribution Channel")):
             combos = _expand_pair(rec, rules, "Plant", "Distribution Channel")
             if not combos:
                 sales_org = normalize_val(rec.get("Sales Organization", ""))
@@ -161,7 +172,7 @@ def expand_sales_wildcards(records: list[dict], rules: list[dict], cfg: MasterCo
                 new["Valuation Area"] = plant
                 out.append(new)
 
-        elif cfg.name == "Customer Master" and (rec.get("Distribution Channel") == "*" or rec.get("Division") == "*"):
+        elif cfg.name == "Customer Master" and (_is_wild(rec, "Distribution Channel") or _is_wild(rec, "Division")):
             combos = _expand_pair(rec, rules, "Distribution Channel", "Division")
             if not combos:
                 sales_org = normalize_val(rec.get("Sales Organization", ""))
@@ -189,10 +200,10 @@ def expand_storage_locations(records: list[dict], sloc_mappings: list[dict], cfg
     """Material Master: Storage Location '*' -> every SLoc mapped to the record's Plant."""
     out: list[dict] = []
     for rec in records:
-        if cfg.name == "Material Master" and rec.get("Storage Location") == "*":
+        if cfg.name == "Material Master" and _is_wild(rec, "Storage Location"):
             plant = normalize_val(rec.get("Plant", ""))
-            slocs = {normalize_val(m.get("storage_location_code", ""))
-                     for m in sloc_mappings if normalize_val(m.get("plant_code", "")) == plant}
+            slocs = list(dict.fromkeys(normalize_val(m.get("storage_location_code", ""))
+                                       for m in sloc_mappings if normalize_val(m.get("plant_code", "")) == plant))
             if not slocs:
                 report.warn("no_storage_location", rec.get(cfg.primary_key, "Unknown"),
                             f"No mapped Storage Location found for Plant '{plant}' "
@@ -352,8 +363,49 @@ def dedupe_rows(rows: list[dict], columns: list[str], sheet: str, primary_key: s
     return out
 
 
+def check_quality(rows: list[dict], fields: list[dict]) -> dict:
+    """Pre-import checks on the rows written to one sheet (report only, the XML is unchanged):
+    mandatory fields left blank, and values longer than the SAP field (when the schema gives a length)."""
+    missing: dict[str, int] = {}
+    too_long: dict[str, dict] = {}
+    seen: set[str] = set()
+    for f in fields:
+        col = f.get("description", f.get("field_name"))
+        if col in seen:
+            continue
+        seen.add(col)
+        try:
+            max_len = int(str(f.get("length", "")).strip())
+        except ValueError:
+            max_len = 0
+        blanks = 0
+        for r in rows:
+            v = str(r.get(col, "")).strip()
+            if not v:
+                blanks += 1
+            elif max_len and len(v) > max_len:
+                t = too_long.setdefault(col, {"rows": 0, "max_length": max_len, "example": v[:120]})
+                t["rows"] += 1
+        if f.get("is_mandatory") and blanks:
+            missing[col] = blanks
+    out: dict = {}
+    if missing:
+        out["missing_mandatory"] = missing
+    if too_long:
+        out["too_long"] = too_long
+    return out
+
+
 def sheet_columns(schema: dict, sheet: str) -> list[str]:
     return [f.get("description", f.get("field_name")) for f in schema[sheet]]
+
+
+_ILLEGAL_XML = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+
+
+def xml_text(value: Any) -> str:
+    """Escapes a cell for XML and drops control characters XML 1.0 forbids."""
+    return saxutils.escape(_ILLEGAL_XML.sub("", str(value)))
 
 
 def _rows_xml(rows: list[dict], columns: list[str]) -> str:
@@ -361,7 +413,7 @@ def _rows_xml(rows: list[dict], columns: list[str]) -> str:
     for row in rows:
         parts.append("    <Row>\n")
         for col in columns:
-            parts.append(f'        <Cell><Data ss:Type="String">{saxutils.escape(str(row.get(col, "")))}</Data></Cell>\n')
+            parts.append(f'        <Cell><Data ss:Type="String">{xml_text(row.get(col, ""))}</Data></Cell>\n')
         parts.append("    </Row>\n")
     return "".join(parts)
 
@@ -389,6 +441,8 @@ def inject_into_template(xml_content: str, data: dict[str, list[dict]], schema: 
                         lambda mt: f'ss:ExpandedRowCount="{int(mt.group(1)) + n}"', inside, count=1)
         xml_content = before + start_tag + inside + _rows_xml(rows, columns) + "</Table>" + after
         report.rows_per_sheet[sheet] = n
+        if q := check_quality(rows, schema[sheet]):
+            report.quality[sheet] = q
     return xml_content
 
 
