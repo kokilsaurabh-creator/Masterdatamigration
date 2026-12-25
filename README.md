@@ -12,7 +12,6 @@ core/       Migration engine (no web/DB code): masters.py, engine.py
 templates/  SAP field schemas (*.json) and XML templates
 db/         SQL migrations for Supabase
 tests/      Engine parity tests + API tests
-ui/, app.py Old Streamlit UI, kept until cutover (not deployed)
 ```
 
 The browser only ever talks to `/api`. Only the server holds the Supabase service key.
@@ -47,10 +46,10 @@ python -m pytest tests -q
 
 ## Deploy (Vercel)
 
-1. Run `db/migrations/001_revamp.sql` in Supabase > SQL Editor (once, at cutover).
+1. Run `db/migrations/001_revamp.sql` in Supabase > SQL Editor (once).
 2. In Vercel > Project > Settings > Environment Variables, set `SUPABASE_URL`, `SUPABASE_SERVICE_KEY` and `JWT_SECRET` (see `.env.example`).
 3. Deploy. `vercel.json` builds `web/` and serves `api/index.py` for `/api/*`.
-4. After the old Streamlit app is retired, run `db/migrations/002_enable_rls.sql`.
+4. Once the new app works, run `db/migrations/002_enable_rls.sql` to lock the tables to the server.
 
 Existing passwords keep working. Each one is upgraded from SHA-256 to bcrypt automatically on the user's next sign-in.
 
@@ -61,3 +60,5 @@ Vercel limits each upload and each response to about 4.5 MB, which is enough for
 1. Add `templates/<name>_fields.json` and its XML template.
 2. Register it in `core/masters.py` (`SCHEMA_FILES`, `MASTER_CONFIGS`, `MASTER_TYPES`).
 3. Add it to `MASTERS` in `web/src/lib/api.ts`.
+
+The old Streamlit app was removed. It's preserved on branch `backup/pre-revamp-2026-12-25`.
