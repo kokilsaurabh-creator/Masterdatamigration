@@ -1,0 +1,7 @@
+# Old Streamlit UI (kept until the React app is live; not deployed to Vercel)
+streamlit
+streamlit-option-menu
+pandas
+supabase
+xlsxwriter
+openpyxl

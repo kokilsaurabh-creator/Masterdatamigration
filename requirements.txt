@@ -1,6 +1,9 @@
-streamlit
-pandas
-supabase
-xlsxwriter
-openpyxl
-streamlit-option-menu
+# API + engine (installed by Vercel for api/index.py)
+fastapi==0.168.5
+python-multipart==0.0.37
+pandas==3.1.2
+openpyxl==3.1.5
+xlsxwriter==3.3.7
+bcrypt==5.1.0
+PyJWT==2.15.1
+supabase==2.34.3

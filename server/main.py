@@ -1,0 +1,556 @@
+"""HTTP API for the Expound Master Data Hub. Every route is under /api.
+
+Local run:  uvicorn server.main:app --reload
+On Vercel the same app is served by api/index.py.
+"""
+from __future__ import annotations
+
+import logging
+from functools import lru_cache
+from typing import Annotated, Any
+from urllib.parse import quote
+
+import jwt
+from fastapi import APIRouter, Depends, FastAPI, File, HTTPException, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel, Field
+
+from core import engine
+from core.masters import MASTER_TYPES, MAPPING_TYPES, SchemaError, get_master_config, load_schema
+from server import workspace as ws
+from server.config import settings
+from server.repository import Repository
+from server.security import (create_token, decode_token, hash_password, is_legacy_hash,
+                             validate_new_password, verify_password)
+
+log = logging.getLogger("mdh")
+XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+# ---------------------------------------------------------------------------
+# Dependencies
+# ---------------------------------------------------------------------------
+@lru_cache(maxsize=1)
+def _default_repo() -> Repository:
+    from server.repository import SupabaseRepository
+    if not settings.supabase_url or not settings.supabase_key:
+        raise RuntimeError("SUPABASE_URL and SUPABASE_SERVICE_KEY must be set.")
+    return SupabaseRepository(settings.supabase_url, settings.supabase_key)
+
+
+def get_repo() -> Repository:
+    return _default_repo()
+
+
+def get_secret() -> str:
+    if not settings.jwt_secret:
+        raise HTTPException(500, "Server is missing JWT_SECRET.")
+    return settings.jwt_secret
+
+
+Repo = Annotated[Repository, Depends(get_repo)]
+
+
+def current_user(request: Request, repo: Repo, secret: Annotated[str, Depends(get_secret)]) -> dict:
+    header = request.headers.get("authorization", "")
+    if not header.lower().startswith("bearer "):
+        raise HTTPException(401, "Not signed in.")
+    try:
+        claims = decode_token(header[7:], secret)
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(401, "Your session has expired. Please sign in again.")
+    except jwt.InvalidTokenError:
+        raise HTTPException(401, "Invalid session.")
+    user = repo.get_user(claims["sub"])
+    if not user:
+        raise HTTPException(401, "Account no longer exists.")
+    if user.get("is_locked"):
+        raise HTTPException(403, "Your account is locked. Please contact an Administrator.")
+    return user
+
+
+User = Annotated[dict, Depends(current_user)]
+
+
+def require_admin(user: User) -> dict:
+    if user.get("role") != "Admin":
+        raise HTTPException(403, "Administrator access required.")
+    return user
+
+
+Admin = Annotated[dict, Depends(require_admin)]
+
+
+def _check_master(master: str) -> None:
+    if master not in MASTER_TYPES:
+        raise HTTPException(404, f"Unknown master type '{master}'.")
+
+
+def require_access(repo: Repository, user: dict, project: str, master: str) -> None:
+    """Server-side permission check (the old app only checked in the UI)."""
+    _check_master(master)
+    if not any(p["project_name"] == project for p in repo.list_projects()):
+        raise HTTPException(404, f"Project '{project}' not found.")
+    if user.get("role") == "Admin":
+        return
+    if not any(p["project_name"] == project and p["master_type"] == master
+               for p in repo.list_permissions(user["id"])):
+        raise HTTPException(403, f"You do not have access to {project} / {master}.")
+
+
+def audit(repo: Repository, user: dict | None, action: str, project: str | None = None,
+          master: str | None = None, details: dict | None = None) -> None:
+    try:
+        repo.add_audit({"username": user["username"] if user else None, "action": action,
+                        "project_name": project, "master_type": master, "details": details or {}})
+    except Exception:  # auditing must never break the request
+        log.exception("audit write failed")
+
+
+def public_user(u: dict) -> dict:
+    return {"id": u["id"], "username": u["username"], "role": u.get("role", "User"),
+            "is_locked": bool(u.get("is_locked")), "failed_attempts": u.get("failed_attempts") or 0,
+            "created_at": u.get("created_at")}
+
+
+def file_response(data: bytes, filename: str, media_type: str) -> Response:
+    return Response(data, media_type=media_type,
+                    headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"})
+
+
+def slug(s: str) -> str:
+    return s.replace(" ", "_")
+
+
+# ---------------------------------------------------------------------------
+# Auth
+# ---------------------------------------------------------------------------
+auth = APIRouter(prefix="/auth", tags=["auth"])
+
+
+class LoginIn(BaseModel):
+    username: str
+    password: str
+
+
+@auth.post("/login")
+def login(body: LoginIn, repo: Repo, secret: Annotated[str, Depends(get_secret)]):
+    generic = HTTPException(401, "Invalid username or password.")
+    user = repo.get_user_by_username(body.username.strip())
+    if not user:
+        raise generic
+    if user.get("is_locked"):
+        raise HTTPException(403, "Your account is locked. Please contact an Administrator.")
+    if not verify_password(body.password, user.get("password_hash", "")):
+        attempts = (user.get("failed_attempts") or 0) + 1
+        fields: dict[str, Any] = {"failed_attempts": attempts}
+        if attempts >= settings.max_failed_logins:
+            fields["is_locked"] = True
+        repo.update_user(user["id"], fields)
+        audit(repo, user, "login_failed", details={"attempts": attempts, "locked": fields.get("is_locked", False)})
+        if fields.get("is_locked"):
+            raise HTTPException(403, "Too many failed attempts. Your account is now locked; contact an Administrator.")
+        raise generic
+    fields = {"failed_attempts": 0}
+    if is_legacy_hash(user["password_hash"]):
+        fields["password_hash"] = hash_password(body.password)  # silent upgrade to bcrypt
+    repo.update_user(user["id"], fields)
+    audit(repo, user, "login")
+    return {"token": create_token(user, secret, settings.session_minutes), "user": public_user(user),
+            "expires_in": settings.session_minutes * 60}
+
+
+@auth.get("/me")
+def me(user: User):
+    return public_user(user)
+
+
+class ChangePasswordIn(BaseModel):
+    current_password: str
+    new_password: str
+
+
+@auth.post("/change-password")
+def change_password(body: ChangePasswordIn, user: User, repo: Repo):
+    if not verify_password(body.current_password, user.get("password_hash", "")):
+        raise HTTPException(400, "Current password is incorrect.")
+    if err := validate_new_password(body.new_password):
+        raise HTTPException(400, err)
+    repo.update_user(user["id"], {"password_hash": hash_password(body.new_password)})
+    audit(repo, user, "password_changed")
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# Projects
+# ---------------------------------------------------------------------------
+projects = APIRouter(prefix="/projects", tags=["projects"])
+
+
+@projects.get("")
+def list_projects(user: User, repo: Repo):
+    rows = repo.list_projects()
+    if user.get("role") == "Admin":
+        names = list(dict.fromkeys(r["project_name"] for r in rows))
+        primary = {}
+        for r in rows:
+            primary.setdefault(r["project_name"], r["master_type"])
+        return [{"project_name": n, "primary_master": primary[n], "masters": MASTER_TYPES} for n in names]
+    allowed: dict[str, list[str]] = {}
+    existing = {r["project_name"] for r in rows}
+    for p in repo.list_permissions(user["id"]):
+        if p["project_name"] in existing and p["master_type"] not in allowed.setdefault(p["project_name"], []):
+            allowed[p["project_name"]].append(p["master_type"])
+    return [{"project_name": n, "primary_master": m[0], "masters": [x for x in MASTER_TYPES if x in m]}
+            for n, m in allowed.items()]
+
+
+class ProjectIn(BaseModel):
+    project_name: str = Field(min_length=1, max_length=120)
+    master_type: str
+
+
+@projects.post("", status_code=201)
+def create_project(body: ProjectIn, admin: Admin, repo: Repo):
+    name = body.project_name.strip()
+    _check_master(body.master_type)
+    if not name:
+        raise HTTPException(400, "Project name is required.")
+    if any(r["project_name"] == name for r in repo.list_projects()):
+        raise HTTPException(409, "A project with this name already exists.")
+    repo.create_project(name, body.master_type)
+    audit(repo, admin, "project_created", name, body.master_type)
+    return {"project_name": name, "primary_master": body.master_type, "masters": MASTER_TYPES}
+
+
+# ---------------------------------------------------------------------------
+# Workspace: /projects/{project}/masters/{master}/...
+# ---------------------------------------------------------------------------
+wsr = APIRouter(prefix="/projects/{project}/masters/{master}", tags=["workspace"])
+
+
+def access(project: str, master: str, user: User, repo: Repo) -> dict:
+    require_access(repo, user, project, master)
+    return user
+
+
+Access = Annotated[dict, Depends(access)]
+
+
+@wsr.get("/schema")
+def get_schema(project: str, master: str, user: Access):
+    try:
+        return {"views": ws.schema_views(master), "mapping_types": MAPPING_TYPES}
+    except SchemaError as e:
+        raise HTTPException(500, str(e))
+
+
+@wsr.get("/summary")
+def get_summary(project: str, master: str, user: Access, repo: Repo):
+    summary = ws.mapping_summary(repo, project, master)
+    summary["rules_count"] = len(repo.list_rules(project, master))
+    summary["rule_fields"] = ws.rule_fields(repo, project, master)
+    summary["input_fields"] = ws.input_fields(repo, project, master)
+    if master == "Material Master":
+        summary["storage_locations"] = len(repo.list_storage_locations(project))
+    return summary
+
+
+@wsr.get("/mappings")
+def get_mappings(project: str, master: str, user: Access, repo: Repo):
+    return [{"view_name": m["view_name"], "field_name": m["field_name"], "mapping_type": m["mapping_type"],
+             "fixed_value": m.get("fixed_value"), "is_mandatory": m.get("is_mandatory", False)}
+            for m in ws.mappings_for_master(repo, project, master)]
+
+
+class MappingItem(BaseModel):
+    field_name: str
+    mapping_type: str = "Blank (Default)"
+    fixed_value: str | None = None
+
+
+class MappingSaveIn(BaseModel):
+    view: str
+    items: list[MappingItem]
+
+
+@wsr.put("/mappings")
+def save_mappings(project: str, master: str, body: MappingSaveIn, user: Access, repo: Repo):
+    try:
+        rows = ws.build_mapping_rows(project, master, body.view, [i.model_dump() for i in body.items])
+    except ws.ValidationError as e:
+        return JSONResponse({"detail": "Some fields need attention.", "errors": e.errors}, status_code=422)
+    repo.upsert_mappings(rows)
+    audit(repo, user, "mappings_saved", project, master, {"view": body.view, "fields": len(rows)})
+    return {"saved": len(rows)}
+
+
+@wsr.get("/rules")
+def get_rules(project: str, master: str, user: Access, repo: Repo):
+    rules = repo.list_rules(project, master)
+    return {"columns": ws.rules_template_columns(repo, project, master), "rows": rules}
+
+
+@wsr.get("/rules/template")
+def rules_template(project: str, master: str, user: Access, repo: Repo):
+    cols = ws.rules_template_columns(repo, project, master)
+    if not ws.rule_fields(repo, project, master):
+        raise HTTPException(400, "No fields are mapped to 'Based on Fixed Rules' yet. Map them in Field Mapping first.")
+    return file_response(ws.excel_template(cols, "Fixed Rules"),
+                         f"{project}_{slug(master)}_Rules_Template.xlsx", XLSX)
+
+
+@wsr.post("/rules/preview")
+async def rules_preview(project: str, master: str, user: Access, repo: Repo, file: UploadFile = File(...)):
+    try:
+        df = ws.read_excel_upload(await file.read())
+    except ws.ValidationError as e:
+        return JSONResponse({"detail": e.errors[0]["message"], "errors": e.errors}, status_code=422)
+    rows = ws.records(df)
+    current = repo.list_rules(project, master)
+    return {"columns": [str(c) for c in df.columns], "rows": rows,
+            "check": ws.column_check(list(df.columns), ws.rules_template_columns(repo, project, master)),
+            "current_count": len(current)}
+
+
+class RulesSaveIn(BaseModel):
+    rows: list[dict[str, Any]]
+
+
+@wsr.put("/rules")
+def save_rules(project: str, master: str, body: RulesSaveIn, user: Access, repo: Repo):
+    repo.replace_rules(project, master, body.rows)
+    audit(repo, user, "rules_saved", project, master, {"rows": len(body.rows)})
+    return {"saved": len(body.rows)}
+
+
+@wsr.get("/source-template")
+def source_template(project: str, master: str, user: Access, repo: Repo):
+    return file_response(ws.excel_template(ws.source_template_columns(repo, project, master), "User Data"),
+                         f"{project}_{slug(master)}_Upload_Template.xlsx", XLSX)
+
+
+@wsr.post("/source/preview")
+async def source_preview(project: str, master: str, user: Access, repo: Repo, file: UploadFile = File(...)):
+    try:
+        df = ws.read_excel_upload(await file.read())
+    except ws.ValidationError as e:
+        return JSONResponse({"detail": e.errors[0]["message"], "errors": e.errors}, status_code=422)
+    return {"columns": [str(c) for c in df.columns], "rows": ws.records(df.head(200)), "total": len(df),
+            "check": ws.column_check(list(df.columns), ws.source_template_columns(repo, project, master))}
+
+
+@wsr.post("/generate")
+async def generate(project: str, master: str, user: Access, repo: Repo, file: UploadFile = File(...)):
+    try:
+        df = ws.read_excel_upload(await file.read())
+    except ws.ValidationError as e:
+        return JSONResponse({"detail": e.errors[0]["message"], "errors": e.errors}, status_code=422)
+    schema = load_schema(master)
+    mappings = ws.mappings_for_master(repo, project, master)
+    if not mappings:
+        raise HTTPException(400, "No field mappings saved for this master yet.")
+    rules = repo.list_rules(project, master)
+    slocs = repo.list_storage_locations(project) if master == "Material Master" else []
+    xml, report = engine.generate_payload(master, df, mappings, rules, schema, slocs)
+    result = report.to_dict()
+    audit(repo, user, "xml_generated", project, master,
+          {"source_records": result["source_records"], "total_rows": result["total_rows"],
+           "warnings": len(result["warnings"])})
+    return {"filename": f"{project}_{slug(master)}_Migration_Payload.xml", "report": result, "xml": xml}
+
+
+# ---------------------------------------------------------------------------
+# Admin
+# ---------------------------------------------------------------------------
+admin = APIRouter(prefix="/admin", tags=["admin"])
+
+
+@admin.get("/users")
+def admin_users(a: Admin, repo: Repo):
+    return [public_user(u) for u in repo.list_users()]
+
+
+class NewUserIn(BaseModel):
+    username: str = Field(min_length=1, max_length=80)
+    password: str
+    role: str = "User"
+
+
+@admin.post("/users", status_code=201)
+def admin_create_user(body: NewUserIn, a: Admin, repo: Repo):
+    username = body.username.strip()
+    if body.role not in ("User", "Admin"):
+        raise HTTPException(400, "Role must be User or Admin.")
+    if err := validate_new_password(body.password):
+        raise HTTPException(400, err)
+    if repo.get_user_by_username(username):
+        raise HTTPException(409, "That username is taken.")
+    u = repo.create_user({"username": username, "password_hash": hash_password(body.password),
+                          "role": body.role, "is_locked": False, "failed_attempts": 0})
+    audit(repo, a, "user_created", details={"username": username, "role": body.role})
+    return public_user(u)
+
+
+class UserPatchIn(BaseModel):
+    role: str | None = None
+    is_locked: bool | None = None
+    username: str | None = None
+
+
+@admin.patch("/users/{user_id}")
+def admin_update_user(user_id: str, body: UserPatchIn, a: Admin, repo: Repo):
+    target = repo.get_user(user_id)
+    if not target:
+        raise HTTPException(404, "User not found.")
+    fields: dict[str, Any] = {}
+    if body.role is not None:
+        if body.role not in ("User", "Admin"):
+            raise HTTPException(400, "Role must be User or Admin.")
+        if str(target["id"]) == str(a["id"]) and body.role != "Admin":
+            raise HTTPException(400, "You can't remove your own Admin role.")
+        fields["role"] = body.role
+    if body.is_locked is not None:
+        if str(target["id"]) == str(a["id"]) and body.is_locked:
+            raise HTTPException(400, "You can't lock your own account.")
+        fields["is_locked"] = body.is_locked
+        if not body.is_locked:
+            fields["failed_attempts"] = 0
+    if body.username is not None:
+        new = body.username.strip()
+        if not new:
+            raise HTTPException(400, "Username can't be empty.")
+        other = repo.get_user_by_username(new)
+        if other and str(other["id"]) != str(target["id"]):
+            raise HTTPException(409, "That username is taken.")
+        fields["username"] = new
+    if fields:
+        repo.update_user(target["id"], fields)
+        audit(repo, a, "user_updated", details={"username": target["username"], **fields})
+    return public_user({**target, **fields})
+
+
+class ResetIn(BaseModel):
+    new_password: str
+
+
+@admin.post("/users/{user_id}/reset-password")
+def admin_reset_password(user_id: str, body: ResetIn, a: Admin, repo: Repo):
+    target = repo.get_user(user_id)
+    if not target:
+        raise HTTPException(404, "User not found.")
+    if err := validate_new_password(body.new_password):
+        raise HTTPException(400, err)
+    repo.update_user(target["id"], {"password_hash": hash_password(body.new_password),
+                                    "failed_attempts": 0, "is_locked": False})
+    audit(repo, a, "password_reset", details={"username": target["username"]})
+    return {"ok": True}
+
+
+@admin.get("/permissions")
+def admin_permissions(a: Admin, repo: Repo):
+    users = {str(u["id"]): u["username"] for u in repo.list_users()}
+    return [{**p, "username": users.get(str(p["user_id"]))} for p in repo.list_permissions()
+            if str(p["user_id"]) in users]
+
+
+class GrantIn(BaseModel):
+    user_id: Any
+    projects: list[str]
+    masters: list[str]
+
+
+@admin.post("/permissions")
+def admin_grant(body: GrantIn, a: Admin, repo: Repo):
+    target = repo.get_user(body.user_id)
+    if not target:
+        raise HTTPException(404, "User not found.")
+    if not body.projects or not body.masters:
+        raise HTTPException(400, "Choose at least one project and one master.")
+    for m in body.masters:
+        _check_master(m)
+    count = 0
+    for p in body.projects:
+        for m in body.masters:
+            repo.add_permission(target["id"], p, m)
+            count += 1
+    audit(repo, a, "permissions_granted", details={"username": target["username"], "projects": body.projects,
+                                                   "masters": body.masters})
+    return {"granted": count}
+
+
+@admin.delete("/permissions/{permission_id}")
+def admin_revoke(permission_id: str, a: Admin, repo: Repo):
+    repo.delete_permission(permission_id)
+    audit(repo, a, "permission_revoked", details={"permission_id": permission_id})
+    return {"ok": True}
+
+
+@admin.get("/projects/{project}/storage-locations")
+def admin_slocs(project: str, a: Admin, repo: Repo):
+    return repo.list_storage_locations(project)
+
+
+@admin.get("/storage-locations/template")
+def admin_sloc_template(a: Admin):
+    import pandas as pd
+    df = pd.DataFrame({"Plant Code": ["P100", "P200", "P300"], "Storage Location Code": ["SL01", "SL02", "SL01"]})
+    return file_response(df.to_csv(index=False).encode(), "plant_sloc_template.csv", "text/csv")
+
+
+@admin.post("/projects/{project}/storage-locations")
+async def admin_sloc_upload(project: str, a: Admin, repo: Repo, file: UploadFile = File(...)):
+    import io
+
+    import pandas as pd
+    try:
+        df = pd.read_csv(io.BytesIO(await file.read()), dtype=str)
+    except Exception as exc:
+        raise HTTPException(400, f"Could not read the CSV: {exc}")
+    if "Plant Code" not in df.columns or "Storage Location Code" not in df.columns:
+        raise HTTPException(400, "CSV must contain 'Plant Code' and 'Storage Location Code' columns.")
+    existing = {(r["plant_code"], r["storage_location_code"]) for r in repo.list_storage_locations(project)}
+    to_add = []
+    for _, row in df.iterrows():
+        if pd.isna(row["Plant Code"]):
+            continue
+        p = str(row["Plant Code"]).strip().upper()
+        s = str(row["Storage Location Code"]).strip().upper()
+        if not p or p == "NAN" or (p, s) in existing:
+            continue
+        existing.add((p, s))
+        to_add.append({"project_name": project, "plant_code": p, "storage_location_code": s})
+    repo.add_storage_locations(to_add)
+    audit(repo, a, "storage_locations_uploaded", project, "Material Master",
+          {"rows": len(df), "added": len(to_add)})
+    return {"processed": len(df), "added": len(to_add)}
+
+
+@admin.get("/audit")
+def admin_audit(a: Admin, repo: Repo, limit: int = 200):
+    return repo.list_audit(min(max(limit, 1), 1000))
+
+
+# ---------------------------------------------------------------------------
+# App
+# ---------------------------------------------------------------------------
+app = FastAPI(title="Expound Master Data Hub API", version="2.0.0",
+              docs_url="/api/docs", openapi_url="/api/openapi.json")
+if settings.cors_origins:
+    app.add_middleware(CORSMiddleware, allow_origins=list(settings.cors_origins),
+                       allow_methods=["*"], allow_headers=["*"])
+
+for r in (auth, projects, wsr, admin):
+    app.include_router(r, prefix="/api")
+
+
+@app.get("/api/health")
+def health():
+    return {"ok": True, "masters": MASTER_TYPES}
+
+
+@app.exception_handler(Exception)
+async def unhandled(request: Request, exc: Exception):
+    log.exception("unhandled error on %s", request.url.path)
+    return JSONResponse({"detail": "Something went wrong on the server. Please try again."}, status_code=500)

@@ -1,0 +1,12 @@
+.venv
+venv
+tests
+ui
+app.py
+configs
+docs
+db
+web/node_modules
+*.txt
+!requirements.txt
+templates/*.bak
