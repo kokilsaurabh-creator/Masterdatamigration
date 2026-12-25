@@ -38,11 +38,6 @@ elif st.session_state['step'] == 2:
     importlib.reload(ui.dashboard)
     ui.dashboard.render_dashboard()
     
-elif st.session_state['step'] == 3:
-    import ui.execution
-    importlib.reload(ui.execution)
-    ui.execution.render_execution()
-
 elif st.session_state['step'] == 4:
     import ui.admin
     importlib.reload(ui.admin)

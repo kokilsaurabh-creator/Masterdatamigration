@@ -33,6 +33,11 @@ XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 # ---------------------------------------------------------------------------
 @lru_cache(maxsize=1)
 def _default_repo() -> Repository:
+    import os
+    if os.environ.get("MDH_DEMO") == "1":
+        from server.demo import demo_repository
+        log.warning("MDH_DEMO=1: using in-memory demo data, not Supabase")
+        return demo_repository()
     from server.repository import SupabaseRepository
     if not settings.supabase_url or not settings.supabase_key:
         raise RuntimeError("SUPABASE_URL and SUPABASE_SERVICE_KEY must be set.")
@@ -44,6 +49,9 @@ def get_repo() -> Repository:
 
 
 def get_secret() -> str:
+    import os
+    if not settings.jwt_secret and os.environ.get("MDH_DEMO") == "1":
+        return "demo-only-secret-not-for-production-use-0123456789"
     if not settings.jwt_secret:
         raise HTTPException(500, "Server is missing JWT_SECRET.")
     return settings.jwt_secret
