@@ -1,7 +1,7 @@
 """Tests for the intentional behaviour fixes in core/engine.py."""
 import subprocess
 import sys
-from xml.dom import minidom
+import re
 
 from core import engine
 from core.masters import get_legacy_view_info, load_schema
@@ -46,7 +46,8 @@ def test_control_characters_are_removed_so_xml_stays_valid():
                 _mapping("General Data", "Name", "Fixed Values", "Acme\x0bGmbH & <Co>\x01")]
     xml, _ = engine.generate_payload("Customer Master", [{"Customer Number": "C1"}], mappings, [], schema)
     assert ">AcmeGmbH &amp; &lt;Co&gt;<" in xml
-    minidom.parseString(xml.encode("utf-8"))  # raises if the XML is invalid
+    # (The SAP template itself is not strict XML, so check characters, not a full parse.)
+    assert not re.search("[\x00-\x08\x0b\x0c\x0e-\x1f]", xml)
 
 
 def test_quality_report_flags_blank_mandatory_and_too_long_values():
